@@ -1,0 +1,158 @@
+{
+  "id": "official.youtube",
+  "name": "YouTube",
+  "author": {
+    "name": "putyy",
+    "url": "https://github.com/putyy/resd-plugin-youtube"
+  },
+  "locales": {
+    "zh-CN": {
+      "name": "YouTube",
+      "description": "从 YouTube 视频详情页捕获浏览器已解析的音视频轨并合并下载。"
+    },
+    "zh": {
+      "name": "YouTube",
+      "description": "从 YouTube 视频详情页捕获浏览器已解析的音视频轨并合并下载。"
+    },
+    "en": {
+      "name": "YouTube",
+      "description": "Captures browser-resolved video and audio tracks from YouTube watch pages and merges them for download."
+    }
+  },
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "runtime": "javascript",
+  "entry": "main.js",
+  "priority": 1850,
+  "requires": {
+    "ffmpeg": ">=6.0"
+  },
+  "permissions": {
+    "domains": [
+      "youtube.com",
+      "www.youtube.com",
+      "m.youtube.com",
+      "youtubei.googleapis.com",
+      "*.googlevideo.com",
+      "i.ytimg.com",
+      "*.ytimg.com"
+    ],
+    "capabilities": [
+      "observe-response",
+      "read-response-body",
+      "emit-resource",
+      "inject-page-script",
+      "page-bridge",
+      "capture-response-body",
+      "enqueue-download",
+      "media.basic"
+    ],
+    "bodyLimit": 16777216
+  },
+  "match": [
+    {
+      "stage": "response",
+      "host": "www.youtube.com",
+      "path": "/watch*",
+      "readBody": true,
+      "contentTypes": ["text/html", "text/html;*"]
+    },
+    {
+      "stage": "response",
+      "host": "youtube.com",
+      "path": "/watch*",
+      "readBody": true,
+      "contentTypes": ["text/html", "text/html;*"]
+    },
+    {
+      "stage": "response",
+      "host": "m.youtube.com",
+      "path": "/watch*",
+      "readBody": true,
+      "contentTypes": ["text/html", "text/html;*"]
+    },
+    {
+      "stage": "response",
+      "host": "www.youtube.com",
+      "path": "/youtubei/v1/player*",
+      "readBody": true,
+      "contentTypes": ["application/json", "application/json;*"]
+    },
+    {
+      "stage": "response",
+      "host": "youtube.com",
+      "path": "/youtubei/v1/player*",
+      "readBody": true,
+      "contentTypes": ["application/json", "application/json;*"]
+    },
+    {
+      "stage": "response",
+      "host": "m.youtube.com",
+      "path": "/youtubei/v1/player*",
+      "readBody": true,
+      "contentTypes": ["application/json", "application/json;*"]
+    },
+    {
+      "stage": "response",
+      "host": "youtubei.googleapis.com",
+      "path": "/youtubei/v1/player*",
+      "readBody": true,
+      "contentTypes": ["application/json", "application/json;*"]
+    },
+    {
+      "stage": "response",
+      "host": "*.googlevideo.com",
+      "path": "/videoplayback*",
+      "readBody": false
+    }
+  ],
+  "pageScripts": [
+    {
+      "id": "media-source-capture",
+      "entry": "page/capture.js",
+      "match": [
+        {"host": "www.youtube.com", "path": "/watch*"},
+        {"host": "youtube.com", "path": "/watch*"},
+        {"host": "m.youtube.com", "path": "/watch*"}
+      ],
+      "runAt": "document-start",
+      "frames": "top",
+      "bridge": true
+    }
+  ],
+  "resourceKinds": [
+    {
+      "id": "media.video",
+      "icon": "video",
+      "color": "#ff0033",
+      "locales": {
+        "zh": {"name": "YouTube 视频"},
+        "en": {"name": "YouTube Video"}
+      }
+    }
+  ],
+  "settingsSchema": {
+    "type": "object",
+    "properties": {
+      "quality": {
+        "type": "string",
+        "enum": ["best", "lowest"],
+        "default": "best",
+        "x-locales": {
+          "zh": {
+            "name": "下载画质",
+            "description": "当浏览器曾加载多个清晰度时，选择最高或最低清晰度。"
+          },
+          "en": {
+            "name": "Download quality",
+            "description": "When the browser has loaded multiple qualities, select the highest or lowest one."
+          }
+        },
+        "x-enumLabels": {
+          "zh": {"best": "最高已捕获", "lowest": "最低已捕获"},
+          "en": {"best": "Best captured", "lowest": "Lowest captured"}
+        }
+      }
+    }
+  }
+}

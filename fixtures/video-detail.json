@@ -1,0 +1,66 @@
+{
+  "observations": [
+    {
+      "stage": "response",
+      "request": {
+        "method": "POST",
+        "url": "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+        "host": "www.youtube.com",
+        "path": "/youtubei/v1/player",
+        "headers": {
+          "Referer": ["https://www.youtube.com/watch?v=WWdlme1EAGI"]
+        }
+      },
+      "response": {
+        "statusCode": 200,
+        "headers": {"Content-Type": ["application/json; charset=utf-8"]},
+        "contentType": "application/json; charset=utf-8",
+        "body": "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"WWdlme1EAGI\",\"title\":\"RAG 工作机制详解——一个高质量知识库背后的技术全流程\",\"author\":\"示例频道\",\"lengthSeconds\":\"125\",\"thumbnail\":{\"thumbnails\":[{\"url\":\"https://i.ytimg.com/vi/WWdlme1EAGI/hqdefault.jpg\",\"width\":480,\"height\":360}]}},\"streamingData\":{\"expiresInSeconds\":\"21600\",\"adaptiveFormats\":[{\"itag\":137,\"mimeType\":\"video/mp4; codecs=\\\"avc1.640028\\\"\",\"width\":1920,\"height\":1080,\"bitrate\":2500000,\"contentLength\":\"25000000\",\"signatureCipher\":\"s=encrypted-video-signature&sp=sig&url=https%3A%2F%2Fr1---sn-example.googlevideo.com%2Fvideoplayback%3Fexpire%3D1800000000%26id%3Do-example-stream%26itag%3D137%26source%3Dyoutube%26mime%3Dvideo%252Fmp4%26clen%3D25000000%26dur%3D125.000%26lmt%3D1700000000000000%26n%3Dobfuscated-video\"},{\"itag\":140,\"mimeType\":\"audio/mp4; codecs=\\\"mp4a.40.2\\\"\",\"audioQuality\":\"AUDIO_QUALITY_MEDIUM\",\"bitrate\":128000,\"contentLength\":\"2000000\",\"signatureCipher\":\"s=encrypted-audio-signature&sp=sig&url=https%3A%2F%2Fr1---sn-example.googlevideo.com%2Fvideoplayback%3Fexpire%3D1800000000%26id%3Do-example-stream%26itag%3D140%26source%3Dyoutube%26mime%3Daudio%252Fmp4%26clen%3D2000000%26dur%3D125.000%26lmt%3D1700000000000001%26n%3Dobfuscated-audio\"}]}}"
+      }
+    },
+    {
+      "stage": "response",
+      "request": {
+        "method": "GET",
+        "url": "https://r1---sn-example.googlevideo.com/videoplayback?expire=1800000000&id=o-example-stream&itag=137&source=youtube&mime=video%2Fmp4&clen=25000000&dur=125.000&lmt=1700000000000000&n=resolved-video&sig=valid-video-signature&range=0-1048575&rn=1&rbuf=0",
+        "host": "r1---sn-example.googlevideo.com",
+        "path": "/videoplayback",
+        "headers": {
+          "Referer": ["https://www.youtube.com/"],
+          "User-Agent": ["Fixture Browser/1.0"]
+        }
+      },
+      "response": {
+        "statusCode": 206,
+        "headers": {"Content-Type": ["video/mp4"], "Content-Range": ["bytes 0-1048575/25000000"]},
+        "contentType": "video/mp4"
+      }
+    },
+    {
+      "stage": "response",
+      "request": {
+        "method": "GET",
+        "url": "https://r1---sn-example.googlevideo.com/videoplayback?expire=1800000000&id=o-example-stream&itag=140&source=youtube&mime=audio%2Fmp4&clen=2000000&dur=125.000&lmt=1700000000000001&n=resolved-audio&sig=valid-audio-signature&range=0-524287&rn=2&rbuf=0",
+        "host": "r1---sn-example.googlevideo.com",
+        "path": "/videoplayback",
+        "headers": {
+          "Referer": ["https://www.youtube.com/"],
+          "User-Agent": ["Fixture Browser/1.0"]
+        }
+      },
+      "response": {
+        "statusCode": 206,
+        "headers": {"Content-Type": ["audio/mp4"], "Content-Range": ["bytes 0-524287/2000000"]},
+        "contentType": "audio/mp4"
+      }
+    }
+  ],
+  "expected": {
+    "resourceCount": 1,
+    "resourceUrls": [
+      "https://r1---sn-example.googlevideo.com/videoplayback?expire=1800000000&id=o-example-stream&itag=137&source=youtube&mime=video%2Fmp4&clen=25000000&dur=125.000&lmt=1700000000000000&n=resolved-video&sig=valid-video-signature",
+      "https://r1---sn-example.googlevideo.com/videoplayback?expire=1800000000&id=o-example-stream&itag=140&source=youtube&mime=audio%2Fmp4&clen=2000000&dur=125.000&lmt=1700000000000001&n=resolved-audio&sig=valid-audio-signature"
+    ],
+    "decision": "continue"
+  }
+}

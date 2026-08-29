@@ -1,0 +1,27 @@
+{
+  "observation": {
+    "stage": "response",
+    "request": {
+      "method": "POST",
+      "url": "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+      "host": "www.youtube.com",
+      "path": "/youtubei/v1/player",
+      "headers": {
+        "Referer": ["https://www.youtube.com/watch?v=045PeQVE5NM"]
+      }
+    },
+    "response": {
+      "statusCode": 200,
+      "headers": {"Content-Type": ["application/json; charset=utf-8"]},
+      "contentType": "application/json; charset=utf-8",
+      "body": "{\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"045PeQVE5NM\",\"title\":\"Progressive response fixture\",\"author\":\"Fixture channel\",\"lengthSeconds\":\"30\"},\"streamingData\":{\"formats\":[{\"itag\":18,\"mimeType\":\"video/mp4; codecs=\\\"avc1.42001E, mp4a.40.2\\\"\",\"audioQuality\":\"AUDIO_QUALITY_LOW\",\"qualityLabel\":\"360p\",\"width\":640,\"height\":360,\"url\":\"https://r1---sn-example.googlevideo.com/videoplayback?expire=1800000000&id=o-progressive-example&itag=18&source=youtube&mime=video%2Fmp4&clen=3000000&dur=30.000&sig=fixture-signature\"}]}}"
+    }
+  },
+  "expected": {
+    "resourceCount": 1,
+    "resourceUrls": [
+      "https://r1---sn-example.googlevideo.com/videoplayback?expire=1800000000&id=o-progressive-example&itag=18&source=youtube&mime=video%2Fmp4&clen=3000000&dur=30.000&sig=fixture-signature"
+    ],
+    "decision": "continue"
+  }
+}
