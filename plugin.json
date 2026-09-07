@@ -6,20 +6,16 @@
     "url": "https://github.com/putyy/resd-plugin-youtube"
   },
   "locales": {
-    "zh-CN": {
-      "name": "YouTube",
-      "description": "从 YouTube 视频详情页捕获浏览器已解析的音视频轨并合并下载。"
-    },
     "zh": {
       "name": "YouTube",
-      "description": "从 YouTube 视频详情页捕获浏览器已解析的音视频轨并合并下载。"
+      "description": "从 YouTube 普通详情页和 Shorts 短视频页捕获音视频轨并合并下载。抓取期间请停留在对应视频，不要关闭、手动刷新或上下滑切换；抓取完成并加入下载任务后即可离开。"
     },
     "en": {
       "name": "YouTube",
-      "description": "Captures browser-resolved video and audio tracks from YouTube watch pages and merges them for download."
+      "description": "Captures video and audio from YouTube watch pages and Shorts for merged downloads. Stay on the matching video during capture: do not close, manually reload, or swipe to another clip. You may leave once capture is complete and the download is queued."
     }
   },
-  "version": "1.0.0",
+  "version": "1.1.0",
   "apiVersion": 1,
   "runtime": "javascript",
   "entry": "main.js",
@@ -50,6 +46,27 @@
     "bodyLimit": 16777216
   },
   "match": [
+    {
+      "stage": "response",
+      "host": "www.youtube.com",
+      "path": "/shorts/*",
+      "readBody": true,
+      "contentTypes": ["text/html", "text/html;*"]
+    },
+    {
+      "stage": "response",
+      "host": "youtube.com",
+      "path": "/shorts/*",
+      "readBody": true,
+      "contentTypes": ["text/html", "text/html;*"]
+    },
+    {
+      "stage": "response",
+      "host": "m.youtube.com",
+      "path": "/shorts/*",
+      "readBody": true,
+      "contentTypes": ["text/html", "text/html;*"]
+    },
     {
       "stage": "response",
       "host": "www.youtube.com",
@@ -111,6 +128,9 @@
       "id": "media-source-capture",
       "entry": "page/capture.js",
       "match": [
+        {"host": "www.youtube.com", "path": "/shorts/*"},
+        {"host": "youtube.com", "path": "/shorts/*"},
+        {"host": "m.youtube.com", "path": "/shorts/*"},
         {"host": "www.youtube.com", "path": "/watch*"},
         {"host": "youtube.com", "path": "/watch*"},
         {"host": "m.youtube.com", "path": "/watch*"}
@@ -120,6 +140,17 @@
       "bridge": true
     }
   ],
+  "actions": {
+    "capture-download": {
+      "kind": "page-command",
+      "pageScript": "media-source-capture",
+      "trackProgress": true,
+      "locales": {
+        "zh": {"name": "抓取并下载", "description": "在对应 YouTube 普通详情页或 Shorts 页面补齐分片，完成后自动下载。抓取期间不要关闭、手动刷新或上下滑切换视频；完成并入队后即可离开。"},
+        "en": {"name": "Capture and download", "description": "Capture media on the matching YouTube watch or Shorts page, then enqueue the download. Do not close, manually reload, or swipe to another video until capture is complete and queued."}
+      }
+    }
+  },
   "resourceKinds": [
     {
       "id": "media.video",
@@ -134,6 +165,14 @@
   "settingsSchema": {
     "type": "object",
     "properties": {
+      "injectDownloadButton": {
+        "type": "boolean",
+        "default": false,
+        "x-locales": {
+          "zh": {"name": "注入下载按钮", "description": "在 YouTube 页面显示抓取按钮、进度和取消入口。默认关闭，页面不显示任何插件界面，请从软件操作并查看进度和错误。请在没有进行抓取时修改设置，保存后刷新页面。"},
+          "en": {"name": "Show download button", "description": "Show capture controls, progress, and cancellation on YouTube. Disabled by default: no plugin UI appears on the page; use the app for capture, progress, and errors. Change this setting only when no capture is running, then reload the page."}
+        }
+      },
       "quality": {
         "type": "string",
         "enum": ["best", "lowest"],

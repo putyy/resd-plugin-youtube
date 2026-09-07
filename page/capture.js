@@ -5,16 +5,46 @@ if (!NativeMediaSource || !NativeSourceBuffer) return;
 
 var records = [];
 var recordsByBuffer = new WeakMap();
+var mediaSourcesByURL = new Map();
+var preloadsByBuffer = new WeakMap();
+var preloadEntries = new Map();
+var preloadBytes = 0;
+var maxPreloadBytes = 128 * 1024 * 1024;
+var maxPreloadTrackBytes = 64 * 1024 * 1024;
+var maxPreloadTracks = 32;
+var maxPreloadChunks = 4096;
+var captureReusesPreload = false;
+var captureOwnsCache = false;
+var captureRecords = null;
+var captureSource = null;
+var captureVideo = null;
+var capturePage = null;
+var captureSubmitted = false;
 var pageGeneration = 0;
 var captureActive = false;
 var captureRunning = false;
 var cancelRequested = false;
 var captureVideoID = "";
+var captureRunID = 0;
 var ui = null;
 var maxBuffers = 4;
 var uploadSliceSize = 16 * 1024 * 1024;
 var retryStorageKey = "__resDownloaderYoutubeCaptureRetry";
-var automaticRetry = false;
+// Bootstrap continuation only; retry allowance is local to each runCapture call.
+var automaticRetryPending = false;
+var retryCommand = null;
+var activeCommand = null;
+var commandStarting = false;
+var injectDownloadButton = false;
+var lastStatus = {message: "正在准备抓取", progress: 0};
+var lastConsoleStatus = "";
+var reportQueue = Promise.resolve();
+var lastReportAt = 0;
+var reportTimer = null;
+var announcementTimer = null;
+var announcementGeneration = 0;
+var announcementSending = false;
+var announcedVideoID = "";
 
 function bytesFrom(value) {
   if (value instanceof ArrayBuffer) return new Uint8Array(value).slice();
@@ -58,7 +88,117 @@ function extensionFromMime(mime, role) {
   return ".mp4";
 }
 
-function registerBuffer(buffer, mime) {
+function discardPreload(history) {
+  if (!history) return;
+  preloadBytes -= history.bytes;
+  history.bytes = 0;
+  history.chunks = [];
+  history.init = null;
+  history.valid = false;
+  preloadEntries.delete(history.buffer);
+}
+
+function invalidatePreload(buffer) {
+  discardPreload(preloadsByBuffer.get(buffer));
+  if (captureReusesPreload && captureRunning && !captureSubmitted) {
+    currentCaptureRecords().forEach(function (record) {
+      if (record.buffer === buffer) record.failed = new Error("预加载媒体已变化，请刷新详情页后重试");
+    });
+  }
+}
+
+function onPreloadFailure() { invalidatePreload(this); }
+
+function preloadParserCompatible(buffer) {
+  // Raw cached fragments do not encode SourceBuffer timeline/window overrides.
+  return buffer.mode === "segments" && buffer.timestampOffset === 0 &&
+    buffer.appendWindowStart === 0 && buffer.appendWindowEnd === Infinity;
+}
+
+function preloadHistory(record) {
+  var history = preloadsByBuffer.get(record.buffer);
+  if (history) return history;
+  history = {buffer: record.buffer, source: record.source, videoId: "", init: null,
+    chunks: [], bytes: 0, valid: false, observable: false};
+  preloadsByBuffer.set(record.buffer, history);
+  if (typeof record.buffer.addEventListener === "function") {
+    record.buffer.addEventListener("error", onPreloadFailure);
+    record.buffer.addEventListener("abort", onPreloadFailure);
+    history.observable = true;
+  }
+  return history;
+}
+
+function rememberPreload(record, bytes, initialization) {
+  var history = preloadHistory(record);
+  if (!preloadParserCompatible(record.buffer)) {
+    invalidatePreload(record.buffer);
+    return;
+  }
+  if (captureActive && currentCaptureRecords().indexOf(record) >= 0) {
+    discardPreload(history);
+    return;
+  }
+  if (initialization) {
+    discardPreload(history);
+    history.source = record.source;
+    history.videoId = "";
+    // Reinitialization over existing media may leave ranges from a different
+    // timeline in SourceBuffer. Only a clean initialization can start a history.
+    history.valid = history.observable && !!record.source && record.buffer.buffered.length === 0;
+  }
+  if (!history.valid) return;
+  var player = currentPlayer();
+  if (player && sourceForVideo(player.video) === history.source) {
+    if (history.videoId && history.videoId !== player.page.videoId) {
+      discardPreload(history);
+      return;
+    }
+    history.videoId = player.page.videoId;
+  }
+  if (!bytes || !bytes.length || history.bytes + bytes.length > maxPreloadTrackBytes ||
+      history.chunks.length >= maxPreloadChunks) {
+    discardPreload(history);
+    return;
+  }
+  while (preloadEntries.size && (preloadBytes + bytes.length > maxPreloadBytes ||
+      !preloadEntries.has(history.buffer) && preloadEntries.size >= maxPreloadTracks)) {
+    var oldest = preloadEntries.values().next().value;
+    discardPreload(oldest);
+    // Once any bytes are lost, do not cache a misleading tail-only history.
+    if (oldest === history) return;
+  }
+  if (initialization) history.init = bytes;
+  else history.chunks.push(bytes);
+  history.bytes += bytes.length;
+  preloadBytes += bytes.length;
+  preloadEntries.delete(history.buffer);
+  preloadEntries.set(history.buffer, history);
+}
+
+function reusablePreloads(video) {
+  var selected = currentCaptureRecords();
+  var source = sourceForVideo(video);
+  if (!source || source !== captureSource || !selected.length || source.sourceBuffers.length !== selected.length) return null;
+  var snapshots = [];
+  var roles = {};
+  for (var index = 0; index < selected.length; index++) {
+    var record = selected[index];
+    var history = preloadsByBuffer.get(record.buffer);
+    if (record.source !== source || record.buffer.updating || !record.role || roles[record.role] || !preloadParserCompatible(record.buffer) ||
+        !history || !history.valid || history.source !== source || !history.init ||
+        history.init !== record.init || !history.chunks.length ||
+        history.videoId && history.videoId !== captureVideoID) return null;
+    snapshots.push({record: record, chunks: history.chunks.slice()});
+    roles[record.role] = true;
+  }
+  // Bind only after every track passes; never borrow a neighbour's buffers or
+  // assume that a partial set of cached audio/video explains video.buffered.
+  selected.forEach(function (record) { preloadsByBuffer.get(record.buffer).videoId = captureVideoID; });
+  return snapshots;
+}
+
+function registerBuffer(buffer, mime, source) {
   var current = recordsByBuffer.get(buffer);
   if (current && current.generation === pageGeneration) {
     if (mime) {
@@ -69,11 +209,13 @@ function registerBuffer(buffer, mime) {
   }
   var record = {
     buffer: buffer,
+    source: source || current && current.source || null,
+    boundVideoID: current && current.boundVideoID || "",
     generation: pageGeneration,
     index: records.length,
     mime: String(mime || (current && current.mime) || ""),
     role: roleFromMime(mime || (current && current.mime)),
-    init: null,
+    init: current && (!current.boundVideoID || current.boundVideoID === currentVideoID()) ? current.init : null,
     key: "",
     started: null,
     queue: Promise.resolve(),
@@ -82,12 +224,20 @@ function registerBuffer(buffer, mime) {
     pendingBytes: 0,
     bytes: 0,
     mediaSegments: 0,
+    receivedSegments: 0,
     initializations: 0,
     failed: null
   };
   records.push(record);
   recordsByBuffer.set(buffer, record);
-  if (captureActive && record.index < maxBuffers) prepareRecord(record);
+  if (captureActive && captureRecords && captureRecords.length < maxBuffers &&
+      (captureSource ? record.source === captureSource : !capturePage.shorts)) {
+    record.index = captureRecords.length;
+    record.boundVideoID = captureVideoID;
+    captureRecords.push(record);
+    if (captureReusesPreload) record.failed = new Error("预加载媒体已变化，请刷新详情页后重试");
+    else prepareRecord(record);
+  }
   return record;
 }
 
@@ -97,7 +247,7 @@ function patchMediaSourceConstructor(Constructor) {
   if (nativeAddSourceBuffer.__resDownloaderCaptureHook) return;
   function addSourceBuffer(type) {
     var buffer = nativeAddSourceBuffer.call(this, type);
-    registerBuffer(buffer, type);
+    registerBuffer(buffer, type, this);
     return buffer;
   }
   addSourceBuffer.__resDownloaderCaptureHook = true;
@@ -107,21 +257,83 @@ function patchMediaSourceConstructor(Constructor) {
 patchMediaSourceConstructor(NativeMediaSource);
 if (window.ManagedMediaSource && window.ManagedMediaSource !== NativeMediaSource) patchMediaSourceConstructor(window.ManagedMediaSource);
 
+// Associate SourceBuffers with the media element actually playing their object URL.
+// The bounded page-local map is never sent to the host or written to a fixture.
+if (typeof URL.createObjectURL === "function") {
+  var nativeCreateObjectURL = URL.createObjectURL;
+  URL.createObjectURL = function (object) {
+    var url = nativeCreateObjectURL.apply(this, arguments);
+    if (object instanceof NativeMediaSource ||
+        window.ManagedMediaSource && object instanceof window.ManagedMediaSource) {
+      mediaSourcesByURL.set(url, object);
+      if (mediaSourcesByURL.size > 64) mediaSourcesByURL.delete(mediaSourcesByURL.keys().next().value);
+    }
+    return url;
+  };
+}
+
+function sourceForVideo(video) {
+  if (!video) return null;
+  var source = video.srcObject;
+  if (source && (source instanceof NativeMediaSource ||
+      window.ManagedMediaSource && source instanceof window.ManagedMediaSource)) return source;
+  return mediaSourcesByURL.get(video.currentSrc || video.src || "") || null;
+}
+
+function recordsForVideo(video, shorts) {
+  var source = sourceForVideo(video);
+  if (!source) return shorts ? [] : records.slice(0, maxBuffers);
+  var selected = [];
+  for (var index = 0; index < source.sourceBuffers.length; index++) {
+    selected.push(registerBuffer(source.sourceBuffers[index], "", source));
+  }
+  return selected.slice(0, maxBuffers);
+}
+
+function currentCaptureRecords() {
+  return captureRecords || records.slice(0, maxBuffers);
+}
+
 var nativeAppendBuffer = NativeSourceBuffer.prototype.appendBuffer;
 NativeSourceBuffer.prototype.appendBuffer = function (value) {
-  var bytes = bytesFrom(value);
   var record = registerBuffer(this, "");
+  var capturing = captureActive && currentCaptureRecords().indexOf(record) >= 0;
+  var bytes = !capturing && value && value.byteLength > maxPreloadTrackBytes ? null : bytesFrom(value);
   var initialization = bytes && looksLikeInitialization(bytes);
+  // Only accepted append calls belong to capture/preload history. If the native
+  // call throws, preserve its behaviour and do not record the rejected bytes.
+  var result = nativeAppendBuffer.call(this, value);
   if (initialization) record.init = bytes;
-  if (bytes && captureActive && record.index < maxBuffers) queueSegment(record, bytes, initialization);
-  return nativeAppendBuffer.call(this, value);
+  if (captureActive && capturePage && !captureTargetMatches()) {
+    captureActive = false;
+    cancelRequested = true;
+    updateStatus("页面已切换，正在停止旧抓取…");
+  }
+  try { rememberPreload(record, bytes, initialization); }
+  catch (error) { discardPreload(preloadsByBuffer.get(this)); }
+  if (captureReusesPreload && captureRunning && initialization && currentCaptureRecords().indexOf(record) >= 0) invalidatePreload(this);
+  if (bytes && captureActive && currentCaptureRecords().indexOf(record) >= 0) {
+    queueSegment(record, bytes, initialization);
+  }
+  return result;
 };
 
 if (typeof NativeSourceBuffer.prototype.changeType === "function") {
   var nativeChangeType = NativeSourceBuffer.prototype.changeType;
   NativeSourceBuffer.prototype.changeType = function (type) {
+    var result = nativeChangeType.call(this, type);
+    invalidatePreload(this);
     registerBuffer(this, type);
-    return nativeChangeType.call(this, type);
+    return result;
+  };
+}
+
+if (typeof NativeSourceBuffer.prototype.abort === "function") {
+  var nativeAbortBuffer = NativeSourceBuffer.prototype.abort;
+  NativeSourceBuffer.prototype.abort = function () {
+    var result = nativeAbortBuffer.call(this);
+    invalidatePreload(this);
+    return result;
   };
 }
 
@@ -139,7 +351,7 @@ async function digest(bytes) {
 }
 
 function captureKey(record) {
-  return "youtube:" + captureVideoID + ":mse:" + record.index;
+  return "youtube:" + captureVideoID + ":mse:" + record.index + ":" + pageApi.pageSessionId + ":" + captureRunID;
 }
 
 function resetPending(record) {
@@ -152,6 +364,18 @@ function appendPending(record, bytes) {
   record.pendingBytes += bytes.length;
 }
 
+async function captureStoreCall(callback, milliseconds, timeoutMessage, failureMessage) {
+  try {
+    return await withTimeout(callback(), milliseconds, timeoutMessage);
+  } catch (error) {
+    var detail = error && error.message || "";
+    var safeMessage = detail === timeoutMessage ? timeoutMessage : failureMessage;
+    var failure = new Error(safeMessage + (detail && detail !== safeMessage ? "：" + detail : ""));
+    failure.safeCaptureMessage = safeMessage;
+    throw failure;
+  }
+}
+
 async function flushRecord(record) {
   if (!record.pendingBytes) return;
   var combined = new Uint8Array(record.pendingBytes);
@@ -162,10 +386,10 @@ async function flushRecord(record) {
   });
   resetPending(record);
   for (var offset = 0; offset < combined.length; offset += uploadSliceSize) {
-    await withTimeout(
-      pageApi.capture.write(record.key, combined.subarray(offset, Math.min(combined.length, offset + uploadSliceSize))),
+    await captureStoreCall(
+      function () { return pageApi.capture.write(record.key, combined.subarray(offset, Math.min(combined.length, offset + uploadSliceSize))); },
       60000,
-      "写入宿主缓存超时"
+      "写入宿主缓存超时", "写入宿主缓存失败"
     );
   }
 }
@@ -177,11 +401,13 @@ function prepareRecord(record) {
   resetPending(record);
   record.bytes = 0;
   record.mediaSegments = 0;
+  record.receivedSegments = 0;
   record.initializations = 0;
   record.failed = null;
   record.queue = Promise.resolve();
   var initial = record.init;
-  record.started = withTimeout(pageApi.capture.start(record.key), 10000, "连接宿主缓存超时").then(async function () {
+  record.started = captureStoreCall(function () { return pageApi.capture.start(record.key); },
+    10000, "连接宿主缓存超时", "连接宿主缓存失败").then(async function () {
     if (!initial) return;
     var key = await digest(initial);
     record.seen.add(key);
@@ -192,17 +418,22 @@ function prepareRecord(record) {
     record.failed = error;
     throw error;
   });
+  // Buffers created during capture may not receive a segment immediately. Observe startup
+  // rejection now; the capture loop and queue still propagate record.failed to the user.
+  record.started.catch(function () {});
   return record.started;
 }
 
 function queueSegment(record, bytes, initialization) {
   if (!record || !bytes || !bytes.length || record.index >= maxBuffers || record.failed) return;
   prepareRecord(record);
+  if (!initialization) record.receivedSegments++;
   record.queue = record.queue.then(async function () {
     if (record.failed || record.generation !== pageGeneration) return;
     await record.started;
     if (initialization) {
-      await withTimeout(pageApi.capture.start(record.key), 10000, "重置宿主缓存超时");
+      await captureStoreCall(function () { return pageApi.capture.start(record.key); },
+        10000, "重置宿主缓存超时", "重置宿主缓存失败");
       record.seen = new Set();
       resetPending(record);
       record.bytes = 0;
@@ -221,18 +452,47 @@ function queueSegment(record, bytes, initialization) {
   });
 }
 
-function currentVideoID() {
+function currentPage() {
   try {
-    var direct = new URL(location.href).searchParams.get("v") || "";
-    if (/^[A-Za-z0-9_-]{11}$/.test(direct)) return direct;
+    var url = new URL(location.href);
+    if (!/^https:\/\/(?:www\.|m\.)?youtube\.com$/.test(url.origin)) return null;
+    var shorts = /^\/shorts\/([A-Za-z0-9_-]{11})\/?$/.exec(url.pathname);
+    var id = shorts ? shorts[1] : url.pathname === "/watch" ? url.searchParams.get("v") || "" : "";
+    if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return null;
+    return {videoId: id, shorts: !!shorts, pageUrl: url.origin + (shorts ? "/shorts/" + id : "/watch?v=" + id)};
   } catch (error) {}
-  var player = document.getElementById("movie_player");
+  return null;
+}
+
+function currentVideoID() {
+  var page = currentPage();
+  return page ? page.videoId : "";
+}
+
+function currentPlayer() {
+  var page = currentPage();
+  if (!page) return null;
+  var player = document.getElementById(page.shorts ? "shorts-player" : "movie_player");
   try {
     var data = player && typeof player.getVideoData === "function" ? player.getVideoData() : null;
-    return data && /^[A-Za-z0-9_-]{11}$/.test(data.video_id) ? data.video_id : "";
-  } catch (error) {
-    return "";
-  }
+    if (!data && !page.shorts) {
+      var details = window.ytInitialPlayerResponse && window.ytInitialPlayerResponse.videoDetails;
+      if (details) data = {video_id: details.videoId, title: details.title};
+    }
+    if (!data || data.video_id !== page.videoId) return null;
+    var video = player && typeof player.querySelector === "function" ? player.querySelector("video") : null;
+    // Never fall back to the first document-wide video on Shorts: movie_player can
+    // coexist there with shorts-player, and neighbouring clips may be preloaded.
+    if (!video && !page.shorts) video = document.querySelector("video.html5-main-video") || document.querySelector("video");
+    return video ? {page: page, player: player, video: video, data: data} : null;
+  } catch (error) { return null; }
+}
+
+function captureTargetMatches() {
+  if (!capturePage || !captureVideo) return true;
+  var current = currentPlayer();
+  return !!current && current.page.pageUrl === capturePage.pageUrl && current.video === captureVideo &&
+    (!captureSource || sourceForVideo(captureVideo) === captureSource) && !captureVideo.mediaKeys;
 }
 
 function currentTitle() {
@@ -240,28 +500,87 @@ function currentTitle() {
   return value || "YouTube 视频";
 }
 
+function playerAnnouncement() {
+  try {
+    var current = currentPlayer();
+    if (!current) return null;
+    var data = current.data;
+    var video = current.video;
+    // During SPA navigation the address can change before the player does.
+    if (!video || video.readyState < 1 || !isFinite(video.duration) || video.duration <= 0 || video.mediaKeys) return null;
+    var title = typeof data.title === "string" && data.title.trim() ? data.title.trim() :
+      current.page.shorts ? "YouTube Shorts " + current.page.videoId : currentTitle();
+    return {type: "player-ready", videoId: current.page.videoId, title: title.slice(0, 500),
+      pageUrl: current.page.pageUrl, lengthSeconds: video.duration};
+  } catch (error) { return null; }
+}
+
+function stopPlayerAnnouncement() {
+  announcementGeneration++;
+  if (announcementTimer) clearTimeout(announcementTimer);
+  announcementTimer = null;
+}
+
+function schedulePlayerAnnouncement() {
+  stopPlayerAnnouncement();
+  var generation = announcementGeneration;
+  async function attempt(number) {
+    if (generation !== announcementGeneration) return;
+    var message = playerAnnouncement();
+    if (message && message.videoId === announcedVideoID) return;
+    if (message && !announcementSending) {
+      announcementSending = true;
+      try {
+        var result = await withTimeout(pageApi.send(message), 5000, "上报页面资源超时");
+        if (result && result.ok && generation === announcementGeneration) {
+          announcedVideoID = message.videoId;
+          return;
+        }
+      } catch (error) { /* Retry a temporarily unavailable bridge, within this readiness window. */ }
+      finally { announcementSending = false; }
+    }
+    if (number < 29 && generation === announcementGeneration) {
+      announcementTimer = setTimeout(function () { void attempt(number + 1); }, 1000);
+    }
+  }
+  void attempt(0);
+}
+
 function consumeAutomaticRetry() {
+  retryCommand = null;
   try {
     var raw = sessionStorage.getItem(retryStorageKey);
     sessionStorage.removeItem(retryStorageKey);
     if (!raw) return false;
     var value = JSON.parse(raw);
-    return value && value.videoId === currentVideoID() && Number(value.expiresAt) > Date.now();
+    if (!value || value.videoId !== currentVideoID() || Number(value.expiresAt) <= Date.now()) return false;
+    if (value.command && typeof value.command.requestId === "string" && typeof value.command.resumeToken === "string") retryCommand = value.command;
+    return true;
   } catch (error) {
     return false;
   }
 }
 
-function scheduleAutomaticRetry() {
-  if (automaticRetry) return false;
+function scheduleAutomaticRetry(retryUsed) {
+  if (retryUsed) return false;
   var videoID = currentVideoID();
   if (!videoID) return false;
   try {
-    sessionStorage.setItem(retryStorageKey, JSON.stringify({videoId: videoID, expiresAt: Date.now() + 60000}));
+    sessionStorage.setItem(retryStorageKey, JSON.stringify({videoId: videoID, expiresAt: Date.now() + 60000, command: activeCommand}));
     return true;
   } catch (error) {
     return false;
   }
+}
+
+function canRetryCapture(message, target) {
+  if (message === "预加载媒体已变化，请刷新详情页后重试") return true;
+  if (message === "播放器尚未准备完成" || message === "等待新的媒体分片超时") return true;
+  // Tail-only coverage can report substantial progress while the first gap is
+  // still zero. Recovery eligibility must not depend on that percentage.
+  return target === 0 && (message === "目标区间加载超时" ||
+    message === "播放器定位失败，请刷新详情页后重试" ||
+    message === "播放器定位恢复超时，请刷新详情页后重试");
 }
 
 function wait(milliseconds) {
@@ -282,72 +601,96 @@ function withTimeout(value, milliseconds, message) {
 }
 
 function resetForPageNavigation() {
-  var staleRecords = records.slice();
+  stopPlayerAnnouncement();
+  announcedVideoID = "";
+  // Once submitted, completed cache belongs to the download queue, not page navigation.
+  var staleRecords = captureRunning && captureOwnsCache && !captureSubmitted ? currentCaptureRecords().slice() : [];
   captureActive = false;
   if (captureRunning) cancelRequested = true;
   pageGeneration++;
   records = [];
-  captureVideoID = "";
+  if (!captureRunning) captureVideoID = "";
   staleRecords.filter(function (record) {
     return !!record.started && !!record.key;
   }).forEach(function (record) {
     withTimeout(pageApi.capture.abort(record.key), 2000, "清理旧页面缓存超时").catch(function () {});
   });
-  if (ui) {
-    ui.progress.style.width = "0";
-    updateStatus(captureRunning ? "页面已切换，正在停止旧抓取…" : "已切换视频，可以开始抓取", 0);
-  }
+  updateStatus(captureRunning ? "页面已切换，正在停止旧抓取…" : "已切换视频，可以开始抓取", 0);
 }
 
-async function playBriefly(video, milliseconds) {
+async function startCapturePlayback(video) {
+  checkCaptureHealth();
+  var rejected = false;
   try {
     await Promise.race([
-      Promise.resolve(video.play()).catch(function () {}),
+      Promise.resolve(video.play()).catch(function () { rejected = true; }),
       wait(1500)
     ]);
-    await wait(milliseconds);
-  } catch (error) {}
+  } catch (error) { rejected = true; }
+  checkCaptureHealth();
+  if (rejected) throw new Error("播放器无法开始播放，请先手动播放视频后重试");
+  // A pending play() can still load data. Keep it alive until this interval's
+  // coverage is sufficient; pausing after a fixed delay stalls Shorts loading.
+}
+
+function pauseCaptureVideo(video) {
+  if (!captureTargetMatches()) return;
   try { video.pause(); } catch (error) {}
 }
 
-function waitForEvent(target, name, timeout) {
-  return new Promise(function (resolve) {
-    var settled = false;
-    function finish() {
-      if (settled) return;
-      settled = true;
-      target.removeEventListener(name, finish);
-      resolve();
-    }
-    target.addEventListener(name, finish, {once: true});
-    setTimeout(finish, timeout);
-  });
-}
-
-async function waitForPlayer() {
+async function waitForPlayer(expectedVideoID) {
   for (var attempt = 0; attempt < 100; attempt++) {
-    var video = document.querySelector("video.html5-main-video") || document.querySelector("video");
-    if (video && isFinite(video.duration) && video.duration > 0 && records.length) return video;
+    if (cancelRequested || expectedVideoID && currentVideoID() !== expectedVideoID) throw new Error("页面已切换，已停止原视频抓取");
+    var current = currentPlayer();
+    var video = current && current.video;
+    if (video && video.mediaKeys) throw new Error("不支持受 DRM 保护的视频");
+    if (video && isFinite(video.duration) && video.duration > 0 && video.readyState >= 1) {
+      var selected = recordsForVideo(video, current.page.shorts);
+      if (selected.length && (!current.page.shorts || selected.some(function (record) { return record.role === "video" && !!record.init; }))) return video;
+    }
     await wait(100);
   }
-  throw new Error("播放器尚未准备完成");
+  var page = currentPage();
+  throw new Error(page && page.shorts ? "无法关联当前短视频的媒体轨道，请刷新详情页后重试" : "播放器尚未准备完成");
 }
 
 async function clearBufferedMedia(duration) {
-  var tasks = records.slice(0, maxBuffers).map(async function (record) {
-    var buffer = record.buffer;
+  // Sequential removal leaves no other cleanup task running if one buffer fails.
+  var activeRecords = currentCaptureRecords();
+  for (var index = 0; index < activeRecords.length; index++) {
+    var buffer = activeRecords[index].buffer;
+    await waitForBufferIdle(buffer);
+    var failed = false;
+    var onFailure = function () { failed = true; };
+    buffer.addEventListener("error", onFailure);
+    buffer.addEventListener("abort", onFailure);
     try {
-      if (buffer.updating) await waitForEvent(buffer, "updateend", 5000);
-      buffer.remove(0, duration + 1);
-      if (buffer.updating) await waitForEvent(buffer, "updateend", 5000);
-    } catch (error) {}
-  });
-  await Promise.all(tasks);
+      checkCaptureHealth();
+      try { buffer.remove(0, duration + 1); }
+      catch (error) { throw new Error("清理播放器缓冲失败，请刷新详情页后重试"); }
+      await waitForBufferIdle(buffer);
+      if (failed) throw new Error("清理播放器缓冲失败，请刷新详情页后重试");
+    } finally {
+      buffer.removeEventListener("error", onFailure);
+      buffer.removeEventListener("abort", onFailure);
+    }
+  }
+}
+
+async function waitForBufferIdle(buffer) {
+  for (var attempt = 0; attempt < 50; attempt++) {
+    checkCaptureHealth();
+    if (!buffer.updating) return;
+    await wait(100);
+  }
+  checkCaptureHealth();
+  if (buffer.updating) throw new Error("清理播放器缓冲超时，请刷新详情页后重试");
 }
 
 function seek(video, seconds) {
   var target = Math.max(0, Math.min(seconds, Math.max(0, video.duration - 0.1)));
-  var player = document.getElementById("movie_player");
+  var current = currentPlayer();
+  var player = current && current.video === video ? current.player : null;
   try {
     if (player && typeof player.seekTo === "function") {
       player.seekTo(target, true);
@@ -355,6 +698,76 @@ function seek(video, seconds) {
     }
   } catch (error) {}
   video.currentTime = target;
+}
+
+async function seekForCapture(video, seconds) {
+  checkCaptureHealth();
+  pauseCaptureVideo(video);
+  var target = Math.max(0, Math.min(seconds, Math.max(0, video.duration - 0.1)));
+  for (var pass = 0; pass < 2; pass++) {
+    checkCaptureHealth();
+    try {
+      if (pass === 0) seek(video, target);
+      else video.currentTime = target;
+    } catch (error) { /* Verify the actual position before failing or falling back. */ }
+    for (var attempt = 0; attempt < 20; attempt++) {
+      checkCaptureHealth();
+      // seeked may wait for missing media data. Verify the requested position,
+      // then allow play() to load it instead of waiting for seeked while paused.
+      if (isFinite(video.currentTime) && Math.abs(video.currentTime - target) <= 0.75) return;
+      await wait(100);
+    }
+    checkCaptureHealth();
+    if (isFinite(video.currentTime) && Math.abs(video.currentTime - target) <= 0.75) return;
+  }
+  throw new Error("播放器定位失败，请刷新详情页后重试");
+}
+
+function recoveryAnchor(video, target) {
+  // Use only the pinned video's *live* buffered ranges, not remembered coverage
+  // or a neighbouring Shorts player. Stay away from range ends and the gap.
+  var best = null;
+  var ranges = video.buffered;
+  if (!ranges) return null;
+  for (var index = 0; index < Math.min(ranges.length, 32); index++) {
+    var start = Math.max(0, ranges.start(index));
+    var end = Math.min(video.duration, ranges.end(index));
+    if (!isFinite(start) || !isFinite(end) || end - start < 0.5) continue;
+    var candidate = Math.max(start + 0.25, Math.min(target, end - 0.25));
+    if (Math.abs(candidate - target) <= 1) continue;
+    if (!best || Math.abs(candidate - target) < Math.abs(best.time - target)) {
+      best = {time: candidate, start: start, end: end};
+    }
+  }
+  return best;
+}
+
+async function recoverCapturePlayback(video, target) {
+  checkCaptureHealth();
+  var anchor = video.seeking || video.readyState < 2 ? recoveryAnchor(video, target) : null;
+  if (anchor) {
+    updateStatus("定位尚未完成，正在重新加载目标区间…");
+    await seekForCapture(video, anchor.time);
+    await startCapturePlayback(video);
+    var ready = false;
+    for (var attempt = 0; attempt <= 30; attempt++) {
+      checkCaptureHealth();
+      // currentTime alone only acknowledges a seek request. Require a usable
+      // frame at the alternate position before requesting the original gap.
+      if (!video.seeking && video.readyState >= 2 &&
+          video.currentTime >= anchor.start && video.currentTime < anchor.end) {
+        ready = true;
+        break;
+      }
+      if (attempt < 30) await wait(100);
+    }
+    if (!ready) throw new Error("播放器定位恢复超时，请刷新详情页后重试");
+    checkCaptureHealth();
+  }
+  await seekForCapture(video, target);
+  await startCapturePlayback(video);
+  // This is a request, not proof of recovery. loadAround still requires actual
+  // target coverage, and its original bounded polling window is not reset.
 }
 
 function mergeRanges(values) {
@@ -388,50 +801,190 @@ function coveredSeconds(coverage, duration) {
   return Math.min(duration, total);
 }
 
-function updateStatus(text, progress) {
+function logStatus(message, progress) {
+  var level = message.indexOf("失败") >= 0 ? "error" :
+    /取消|重新连接|停止旧抓取|停止原视频抓取|再次唤醒|定位尚未完成/.test(message) ? "warn" : "info";
+  var percent = typeof progress === "number" && isFinite(progress) ? Math.floor(Math.max(0, Math.min(100, progress))) : null;
+  var line = message + (percent !== null && message.indexOf("%") < 0 ? " (" + percent + "%)" : "");
+  var key = level + ":" + line;
+  if (key === lastConsoleStatus) return;
+  lastConsoleStatus = key;
+  // Only fixed status text and numeric progress belong here, never bridge errors or payloads.
+  try {
+    if (typeof console === "undefined") return;
+    var write = console[level] || console.log;
+    if (typeof write === "function") write.call(console, "[res-downloader][YouTube] " + line);
+  } catch (error) { /* A website's console override must not interrupt capture. */ }
+}
+
+var captureValidationMessages = {
+  context_missing: "页面会话上下文缺失，请重新加载插件并刷新详情页",
+  script_mismatch: "页面脚本不匹配，请重新安装插件并刷新详情页",
+  page_invalid: "视频页面地址无效，请打开对应详情页后重试",
+  video_id_invalid: "抓取消息中的视频 ID 无效，请刷新详情页后重试",
+  video_mismatch: "抓取视频与页面视频不一致，请打开对应视频后重试",
+  origin_invalid: "页面会话来源无效，请刷新详情页后重试",
+  origin_mismatch: "抓取页面与会话来源不一致，请刷新详情页后重试"
+};
+
+function captureBridgeError(result) {
+  var validation = result && result.data && result.data.validation;
+  var code = validation && validation.code;
+  if (typeof code === "string" && Object.prototype.hasOwnProperty.call(captureValidationMessages, code)) {
+    var checks = {};
+    ["contextPresent", "scriptMatches", "pageParsed", "videoIdValid", "videoMatches", "originValid", "originMatches"].forEach(function (key) {
+      var value = validation.checks && validation.checks[key];
+      checks[key] = typeof value === "boolean" ? value : null;
+    });
+    // Copy only fixed codes and boolean checks from the bridge, never its payload.
+    logStatus("页面消息校验失败 " + JSON.stringify({code: code, checks: checks}));
+    return new Error(captureValidationMessages[code]);
+  }
+  return new Error(result && result.error || "资源上报失败");
+}
+
+async function validateCaptureTarget(page) {
+  var result = await withTimeout(pageApi.send({type: "capture-validate", pageUrl: page.pageUrl, videoId: page.videoId}),
+    10000, "校验抓取页面超时");
+  if (!result || !result.data || result.data.captureProtocol !== "capture-validation-v1") {
+    throw new Error("插件与页面脚本版本不一致，请重新安装插件并刷新详情页");
+  }
+  if (result.ok !== true) throw captureBridgeError(result);
+}
+
+function safeCaptureFailure(error) {
+  // Exact allowlist only: raw browser/bridge errors may contain private URLs or tokens.
+  var known = ["播放器尚未准备完成", "等待新的媒体分片超时", "目标区间加载超时",
+    "预加载媒体已变化，请刷新详情页后重试",
+    "播放器无法开始播放，请先手动播放视频后重试", "播放器定位失败，请刷新详情页后重试",
+    "播放器定位恢复超时，请刷新详情页后重试",
+    "清理播放器缓冲失败，请刷新详情页后重试", "清理播放器缓冲超时，请刷新详情页后重试",
+    "无法关联当前短视频的媒体轨道，请刷新详情页后重试", "不支持受 DRM 保护的视频",
+    "没有捕获到视频轨道", "无法识别视频 ID", "页面已切换，请打开对应视频后重试",
+    "视频区间没有完整覆盖", "资源上报失败", "确认页面命令超时", "创建下载任务超时", "校验抓取页面超时",
+    "插件与页面脚本版本不一致，请重新安装插件并刷新详情页",
+    "连接宿主缓存超时", "连接宿主缓存失败", "重置宿主缓存超时", "重置宿主缓存失败",
+    "写入宿主缓存超时", "写入宿主缓存失败", "完成宿主缓存超时", "完成宿主缓存失败"];
+  var message = error && error.safeCaptureMessage || error && error.message;
+  var validationKnown = Object.keys(captureValidationMessages).some(function (key) { return captureValidationMessages[key] === message; });
+  return known.indexOf(message) >= 0 || validationKnown ? "抓取失败：" + message : "抓取失败，请在软件中查看错误详情";
+}
+
+function updateStatus(text, progress, consoleMessage) {
+  lastStatus = {message: String(text).slice(0, 250), progress: typeof progress === "number" ? Math.max(0, Math.min(100, progress)) : lastStatus.progress};
+  logStatus(consoleMessage || lastStatus.message, progress);
+  if (activeCommand && Date.now() - lastReportAt >= 1500) void reportCommand("running");
   if (!ui) return;
   ui.status.textContent = text;
   if (typeof progress === "number") ui.progress.style.width = Math.max(0, Math.min(100, progress)) + "%";
 }
 
-function capturedMediaSegments() {
-  return records.slice(0, maxBuffers).reduce(function (total, record) {
-    return total + record.mediaSegments;
+function reportCommand(state) {
+  if (!activeCommand || !pageApi.commands) return Promise.resolve();
+  var command = activeCommand;
+  var report = {state: state, message: lastStatus.message, progress: lastStatus.progress};
+  lastReportAt = Date.now();
+  reportQueue = reportQueue.catch(function () {}).then(function () {
+    return withTimeout(pageApi.commands.report(command.requestId, report), 10000, "报告抓取进度超时");
+  });
+  // A lost command lease must stop capture instead of silently creating an untracked download.
+  return reportQueue.catch(function () {
+    if (activeCommand === command && state === "running") cancelRequested = true;
+  });
+}
+
+function receivedMediaSegments() {
+  return currentCaptureRecords().reduce(function (total, record) {
+    return total + record.receivedSegments;
   }, 0);
 }
 
-async function loadAround(video, target, coverage) {
-  var startingSegments = capturedMediaSegments();
-  seek(video, target);
-  await waitForEvent(video, "seeked", 4000);
-  await playBriefly(video, 500);
-  var previousEnd = -1;
-  var stalled = 0;
-  for (var attempt = 0; attempt < 60; attempt++) {
-    if (cancelRequested) throw new Error("已取消");
-    coverage = rememberBuffered(video, coverage);
-    var containing = null;
-    for (var index = 0; index < coverage.length; index++) {
-      if (coverage[index][0] <= target + 0.75 && coverage[index][1] >= target) containing = coverage[index];
-    }
-    if (containing && (containing[1] >= target + 2 || containing[1] >= video.duration - 0.5)) return coverage;
-    var end = containing ? containing[1] : -1;
-    stalled = end === previousEnd ? stalled + 1 : 0;
-    previousEnd = end;
-    if (attempt === 10 && capturedMediaSegments() === startingSegments) {
-      throw new Error("捕获轨道尚未连接");
-    }
-    if (stalled === 12) {
-      await playBriefly(video, 750);
-    }
-    await wait(500);
+function checkCaptureHealth() {
+  if (!captureTargetMatches()) throw new Error("页面已切换，已停止原视频抓取");
+  if (cancelRequested) throw new Error("已取消");
+  if (captureReusesPreload) {
+    var selected = currentCaptureRecords();
+    if (!captureSource || captureSource.sourceBuffers.length !== selected.length || selected.some(function (record, index) {
+      return record.buffer !== captureSource.sourceBuffers[index];
+    })) throw new Error("预加载媒体已变化，请刷新详情页后重试");
   }
-  throw new Error("目标区间加载超时");
+  currentCaptureRecords().forEach(function (record) {
+    if (record.failed) throw record.failed;
+  });
 }
 
-async function completeCapture(videoID, title) {
+async function loadAround(video, target, coverage) {
+  checkCaptureHealth();
+  var startingSegments = receivedMediaSegments();
+  try {
+    await seekForCapture(video, target);
+    await startCapturePlayback(video);
+    var previousEnd = -1;
+    var stalled = 0;
+    var wakeAttempted = false;
+    for (var attempt = 0; attempt <= 60; attempt++) {
+      checkCaptureHealth();
+      coverage = rememberBuffered(video, coverage);
+      var progress = Math.min(99, coveredSeconds(coverage, video.duration) / video.duration * 100);
+      if (Math.floor(progress) > Math.floor(lastStatus.progress)) updateStatus("正在抓取 " + Math.floor(progress) + "%", progress);
+      var containing = null;
+      for (var index = 0; index < coverage.length; index++) {
+        if (coverage[index][0] <= target + 0.75 && coverage[index][1] >= target) containing = coverage[index];
+      }
+      if (containing && (containing[1] >= target + 2 || containing[1] >= video.duration - 0.5)) return coverage;
+      if (attempt === 60) break;
+      var end = containing ? containing[1] : -1;
+      stalled = end === previousEnd ? stalled + 1 : 0;
+      previousEnd = end;
+      if (!wakeAttempted && stalled >= 10) {
+        wakeAttempted = true;
+        updateStatus("加载暂时停滞，正在再次唤醒播放器…");
+        logCaptureDiagnostics(video, target);
+        await recoverCapturePlayback(video, target);
+      }
+      await wait(500);
+    }
+    checkCaptureHealth();
+    if (receivedMediaSegments() === startingSegments) throw new Error("等待新的媒体分片超时");
+    throw new Error("目标区间加载超时");
+  } catch (error) {
+    // Snapshot before finally pauses the video, preserving the failure state.
+    logCaptureDiagnostics(video, target);
+    throw error;
+  } finally {
+    pauseCaptureVideo(video);
+  }
+}
+
+function logCaptureDiagnostics(video, target) {
+  // Only bounded numeric state and fixed role labels; never URLs, exceptions,
+  // MIME strings, command parameters, cache keys or page/session identifiers.
+  function number(value) { return typeof value === "number" && isFinite(value) ? Math.round(value * 1000) / 1000 : null; }
+  function ranges(buffer) {
+    var result = [];
+    try {
+      var values = buffer.buffered;
+      for (var index = 0; index < Math.min(values.length, 8); index++) result.push([number(values.start(index)), number(values.end(index))]);
+    } catch (error) {}
+    return result;
+  }
+  try {
+    console.warn("[res-downloader][YouTube] 播放器诊断 " + JSON.stringify({
+      target: number(target), time: number(video.currentTime), duration: number(video.duration),
+      paused: !!video.paused, seeking: !!video.seeking, readyState: number(video.readyState),
+      mediaError: video.error ? number(video.error.code) : null, buffered: ranges(video),
+      tracks: currentCaptureRecords().slice(0, maxBuffers).map(function (record) {
+        return {role: record.role === "audio" ? "audio" : record.role === "video" ? "video" : "unknown",
+          received: number(record.receivedSegments), segments: number(record.mediaSegments), bytes: number(record.bytes),
+          updating: !!record.buffer.updating, buffered: ranges(record.buffer)};
+      })
+    }));
+  } catch (error) {}
+}
+
+async function completeCapture(videoID, title, generation) {
   captureActive = false;
-  var activeRecords = records.slice(0, maxBuffers).filter(function (record) { return !!record.started; });
+  var activeRecords = currentCaptureRecords().filter(function (record) { return !!record.started; });
   await Promise.all(activeRecords.map(function (record) { return record.queue; }));
   activeRecords.forEach(function (record) {
     if (record.failed) throw record.failed;
@@ -443,7 +996,7 @@ async function completeCapture(videoID, title) {
     if (!largestByRole[record.role] || record.bytes > largestByRole[record.role].bytes) largestByRole[record.role] = record;
   });
   var selectedRecords = Object.keys(largestByRole).map(function (role) { return largestByRole[role]; });
-  var discardedRecords = records.slice(0, maxBuffers).filter(function (record) {
+  var discardedRecords = currentCaptureRecords().filter(function (record) {
     return !!record.started && selectedRecords.indexOf(record) < 0;
   });
   activeRecords = selectedRecords;
@@ -454,10 +1007,22 @@ async function completeCapture(videoID, title) {
     return withTimeout(pageApi.capture.abort(record.key), 5000, "清理宿主缓存超时").catch(function () {});
   }));
   await Promise.all(activeRecords.map(function (record) {
-    return withTimeout(pageApi.capture.complete(record.key), 10000, "完成宿主缓存超时");
+    return captureStoreCall(function () { return pageApi.capture.complete(record.key); },
+      10000, "完成宿主缓存超时", "完成宿主缓存失败");
   }));
+  if (cancelRequested || generation !== pageGeneration || currentVideoID() !== videoID) throw new Error("已取消");
+  checkCaptureHealth();
+  logStatus("正在创建下载任务", 100);
+  if (activeCommand) {
+    await reportQueue.catch(function () {});
+    await withTimeout(pageApi.commands.report(activeCommand.requestId, {state: "running", progress: 100, message: "正在创建下载任务"}), 10000, "确认页面命令超时");
+  }
+  if (cancelRequested || generation !== pageGeneration || currentVideoID() !== videoID) throw new Error("已取消");
+  checkCaptureHealth();
+  captureSubmitted = true;
   var result = await withTimeout(pageApi.send({
     type: "capture-complete",
+    pageUrl: capturePage ? capturePage.pageUrl : location.href,
     videoId: videoID,
     title: title,
     tracks: activeRecords.map(function (record) {
@@ -471,70 +1036,159 @@ async function completeCapture(videoID, title) {
       };
     })
   }), 10000, "创建下载任务超时");
-  if (!result || !result.ok) throw new Error(result && result.error || "资源上报失败");
+  if (!result || !result.ok) {
+    captureSubmitted = false;
+    throw captureBridgeError(result);
+  }
 }
 
-async function runCapture() {
+async function runCapture(expectedVideoID, resumedAfterReload) {
   if (captureRunning) {
     cancelRequested = true;
     updateStatus("正在取消…");
     return;
   }
+  // A new user command/button click gets its own allowance, even for the same
+  // video. Only the explicit bootstrap continuation has already used its retry.
+  var retryUsed = resumedAfterReload === true;
+  automaticRetryPending = false;
+  retryCommand = null;
   captureRunning = true;
+  captureReusesPreload = false;
+  captureOwnsCache = false;
+  captureSubmitted = false;
+  // No cache belongs to this run until preflight succeeds and prepareRecord starts.
+  // A failed preflight must not abort a preceding run's submitted download cache.
+  captureRecords = [];
+  captureRunID++;
+  lastConsoleStatus = "";
   cancelRequested = false;
-  ui.button.textContent = "取消抓取";
+  installButton();
+  if (ui) ui.button.textContent = "取消抓取";
   var video = null;
   var original = null;
   var completedSuccessfully = false;
-  var furthestProgress = 0;
+  var target = null;
+  var loadingInterval = false;
   var runGeneration = pageGeneration;
+  var retryScheduled = false;
+  var commandState = "failed";
+  if (activeCommand) reportTimer = setInterval(function () { void reportCommand("running"); }, 15000);
   try {
-    video = await waitForPlayer();
+    updateStatus("开始抓取，正在等待播放器…", 0);
+    video = await waitForPlayer(expectedVideoID || currentVideoID());
     captureVideoID = currentVideoID();
     if (!captureVideoID) throw new Error("无法识别视频 ID");
-    original = {time: video.currentTime, paused: video.paused, muted: video.muted, rate: video.playbackRate};
-    video.muted = true;
-    captureActive = true;
-    records.slice(0, maxBuffers).forEach(function (record) {
-      record.started = null;
-      prepareRecord(record);
-    });
-    updateStatus("正在清理播放器缓冲…", 0);
-    await clearBufferedMedia(video.duration);
+    if (expectedVideoID && captureVideoID !== expectedVideoID) throw new Error("页面已切换，请打开对应视频后重试");
+    capturePage = currentPage();
+    captureVideo = video;
+    captureSource = sourceForVideo(video);
+    checkCaptureHealth();
+    updateStatus("正在校验抓取页面…", 0);
+    await validateCaptureTarget(capturePage);
     if (cancelRequested || runGeneration !== pageGeneration) throw new Error("已取消");
+    checkCaptureHealth();
+    captureRecords = recordsForVideo(video, capturePage.shorts);
+    if (capturePage.shorts && (!captureSource || !captureRecords.length)) throw new Error("无法关联当前短视频的媒体轨道，请刷新详情页后重试");
+    captureRecords.forEach(function (record, index) {
+      record.index = index;
+      record.boundVideoID = captureVideoID;
+      record.failed = null;
+    });
+    var player = currentPlayer();
+    var captureTitle = player && typeof player.data.title === "string" && player.data.title.trim() ? player.data.title :
+      capturePage.shorts ? "YouTube Shorts " + captureVideoID : currentTitle();
+    original = {time: video.currentTime, paused: video.paused, muted: video.muted, rate: video.playbackRate, loop: video.loop};
+    pauseCaptureVideo(video);
+    video.muted = true;
+    video.playbackRate = 1;
+    video.loop = false;
+    // Stop playback and settle accepted appends before taking an all-track
+    // snapshot. No host writes happen during passive preloading.
+    for (var preloadIndex = 0; preloadIndex < captureRecords.length; preloadIndex++) {
+      await waitForBufferIdle(captureRecords[preloadIndex].buffer);
+    }
+    checkCaptureHealth();
+    var preloaded = reusablePreloads(video);
+    captureReusesPreload = !!preloaded;
+    captureOwnsCache = true;
+    captureActive = true;
+    updateStatus(preloaded ? "正在复用预加载分片…" : "正在连接宿主缓存…", 0);
+    var starts = currentCaptureRecords().map(function (record) {
+      record.started = null;
+      var started = prepareRecord(record);
+      discardPreload(preloadsByBuffer.get(record.buffer));
+      return started;
+    });
+    // Enqueue saved media synchronously before yielding to live append events.
+    // prepareRecord has already enqueued each track's initialization segment.
+    if (preloaded) preloaded.forEach(function (snapshot) {
+      snapshot.chunks.forEach(function (bytes) { queueSegment(snapshot.record, bytes, false); });
+    });
+    preloaded = null;
+    await Promise.all(starts);
+    checkCaptureHealth();
     var coverage = [];
+    if (captureReusesPreload) {
+      await Promise.all(currentCaptureRecords().map(function (record) { return record.queue; }));
+      checkCaptureHealth();
+      coverage = rememberBuffered(video, []);
+    } else {
+      updateStatus("正在清理播放器缓冲…", 0);
+      await clearBufferedMedia(video.duration);
+    }
+    if (cancelRequested || runGeneration !== pageGeneration) throw new Error("已取消");
     var loops = 0;
     while (loops++ < 2000) {
-      var target = firstGap(coverage, video.duration);
+      target = firstGap(coverage, video.duration);
       if (target === null) break;
       var progress = video.duration ? coveredSeconds(coverage, video.duration) / video.duration * 100 : 0;
-      furthestProgress = Math.max(furthestProgress, progress);
       updateStatus("正在抓取 " + Math.floor(progress) + "%", progress);
+      loadingInterval = true;
       coverage = await loadAround(video, target, coverage);
+      loadingInterval = false;
     }
     if (firstGap(coverage, video.duration) !== null) throw new Error("视频区间没有完整覆盖");
     if (cancelRequested || runGeneration !== pageGeneration) throw new Error("已取消");
     updateStatus("正在写入缓存…", 100);
-    await completeCapture(captureVideoID, currentTitle());
+    await completeCapture(captureVideoID, captureTitle, runGeneration);
     completedSuccessfully = true;
+    commandState = "completed";
     updateStatus("抓取完成，已加入下载任务", 100);
   } catch (error) {
     captureActive = false;
+    if (video && !loadingInterval) logCaptureDiagnostics(video, target);
     var message = error && error.message || "未知错误";
-    if ((message === "播放器尚未准备完成" || message === "捕获轨道尚未连接" ||
-        (message === "目标区间加载超时" && furthestProgress < 1)) && scheduleAutomaticRetry()) {
+    if (!cancelRequested && runGeneration === pageGeneration && captureTargetMatches() &&
+        canRetryCapture(message, target) && scheduleAutomaticRetry(retryUsed)) {
+      retryScheduled = true;
       updateStatus("正在重新连接播放器…", 0);
-      setTimeout(function () { location.reload(); }, 150);
+      await reportCommand("running");
+      var retryVideoID = currentVideoID();
+      var retryOwner = activeCommand;
+      setTimeout(function () {
+        if (runGeneration === pageGeneration && currentVideoID() === retryVideoID) location.reload();
+        else {
+          try { sessionStorage.removeItem(retryStorageKey); } catch (error) {}
+          updateStatus("页面已切换，已停止原视频抓取");
+          void reportCommand("cancelled").then(function () {
+            if (activeCommand === retryOwner) activeCommand = null;
+          });
+        }
+      }, 150);
     } else {
-      updateStatus(message === "已取消" ? "已取消" : "抓取失败：" + message);
+      var cancelled = message === "已取消" || message === "页面已切换，已停止原视频抓取";
+      commandState = cancelled ? "cancelled" : "failed";
+      updateStatus(cancelled ? message : "抓取失败：" + message, undefined,
+        cancelled ? message : safeCaptureFailure(error));
     }
   } finally {
     captureActive = false;
-    await Promise.all(records.slice(0, maxBuffers).map(function (record) {
+    await Promise.all(currentCaptureRecords().map(function (record) {
       return Promise.resolve(record.queue).catch(function () {});
     }));
-    if (!completedSuccessfully) {
-      await Promise.all(records.slice(0, maxBuffers).filter(function (record) {
+    if (captureOwnsCache && !completedSuccessfully && !captureSubmitted) {
+      await Promise.all(currentCaptureRecords().filter(function (record) {
         return !!record.started && !!record.key;
       }).map(function (record) {
         return withTimeout(pageApi.capture.abort(record.key), 5000, "清理宿主缓存超时").catch(function () {});
@@ -542,20 +1196,35 @@ async function runCapture() {
     }
     captureRunning = false;
     cancelRequested = false;
-    ui.button.textContent = "抓取视频";
-    if (video && original && runGeneration === pageGeneration) {
+    if (reportTimer) clearInterval(reportTimer);
+    reportTimer = null;
+    if (!retryScheduled) {
+      await reportCommand(commandState);
+      activeCommand = null;
+    }
+    if (ui) ui.button.textContent = "抓取视频";
+    if (video && original && runGeneration === pageGeneration && captureTargetMatches()) {
       try {
         video.muted = original.muted;
         video.playbackRate = original.rate;
+        video.loop = original.loop;
         seek(video, original.time);
-        if (!original.paused) Promise.resolve(video.play()).catch(function () {});
+        if (original.paused) video.pause();
+        else Promise.resolve(video.play()).catch(function () {});
       } catch (error) {}
     }
+    captureRecords = null;
+    captureReusesPreload = false;
+    captureOwnsCache = false;
+    captureSource = null;
+    captureVideo = null;
+    capturePage = null;
+    captureSubmitted = false;
   }
 }
 
 function installButton() {
-  if (ui || !document.documentElement) return;
+  if (!injectDownloadButton || ui || !document.documentElement) return;
   var root = document.createElement("div");
   root.setAttribute("data-res-downloader-youtube", "capture");
   root.style.position = "fixed";
@@ -571,7 +1240,7 @@ function installButton() {
   root.style.boxShadow = "0 6px 24px rgba(0,0,0,.35)";
   var button = document.createElement("button");
   button.type = "button";
-  button.textContent = "抓取视频";
+  button.textContent = captureRunning ? "取消抓取" : "抓取视频";
   button.style.width = "100%";
   button.style.padding = "9px 12px";
   button.style.border = "0";
@@ -581,7 +1250,7 @@ function installButton() {
   button.style.fontWeight = "600";
   button.style.cursor = "pointer";
   var status = document.createElement("div");
-  status.textContent = "自动加载完整音视频分片";
+  status.textContent = captureRunning ? lastStatus.message : "自动加载完整音视频分片";
   status.style.marginTop = "8px";
   status.style.wordBreak = "break-word";
   var bar = document.createElement("div");
@@ -591,7 +1260,7 @@ function installButton() {
   bar.style.borderRadius = "2px";
   bar.style.background = "rgba(255,255,255,.2)";
   var progress = document.createElement("div");
-  progress.style.width = "0";
+  progress.style.width = captureRunning ? lastStatus.progress + "%" : "0";
   progress.style.height = "100%";
   progress.style.background = "#ff0033";
   progress.style.transition = "width .2s ease";
@@ -601,18 +1270,76 @@ function installButton() {
   root.appendChild(bar);
   document.documentElement.appendChild(root);
   ui = {root: root, button: button, status: status, progress: progress};
-  button.addEventListener("click", runCapture);
-  if (automaticRetry) {
-    updateStatus("正在自动重试抓取…", 0);
-    setTimeout(runCapture, 0);
+  button.addEventListener("click", function () { if (captureRunning || !commandStarting) void runCapture(); });
+}
+
+async function receiveCommand(message) {
+  if (!message || message.protocol !== 1 || message.type !== "resource-action" || message.actionId !== "capture-download" ||
+      typeof message.requestId !== "string" || !/^[a-f0-9]{32}$/.test(message.requestId)) return;
+  if (!pageApi.commands) return;
+  var videoID = message.data && message.data.videoId;
+  if (typeof videoID !== "string" || !/^[A-Za-z0-9_-]{11}$/.test(videoID) || videoID !== currentVideoID() ||
+      !message.resource || message.resource.groupKey !== "youtube:" + videoID || captureRunning || commandStarting || activeCommand) {
+    await pageApi.commands.report(message.requestId, {state: "rejected", message: "请打开对应视频并等待当前抓取结束"});
+    return;
+  }
+  commandStarting = true;
+  try {
+    var claim = await withTimeout(pageApi.commands.claim(message.requestId), 10000, "领取页面命令超时");
+    if (!claim.accepted) return;
+    activeCommand = {requestId: message.requestId, resumeToken: claim.resumeToken, videoId: videoID};
+    await runCapture(videoID);
+  } finally {
+    commandStarting = false;
   }
 }
 
-document.addEventListener("yt-navigate-start", resetForPageNavigation, true);
-window.addEventListener("pageshow", function (event) {
-  if (event.persisted) resetForPageNavigation();
+async function initializeControls() {
+  schedulePlayerAnnouncement();
+  try {
+    var settings = await withTimeout(pageApi.send({type: "page-ready"}), 10000, "读取插件设置超时");
+    injectDownloadButton = !!(settings.ok && settings.data && settings.data.injectDownloadButton === true);
+  } catch (error) { /* Fail closed: no page UI if settings cannot be read. */ }
+  if (injectDownloadButton) installButton();
+  if (automaticRetryPending) {
+    // Consume before any asynchronous claim. Old continuation state must not
+    // survive completion, failed claims, SPA navigation, or another startup call.
+    var resumeCommand = retryCommand;
+    automaticRetryPending = false;
+    retryCommand = null;
+    if (captureRunning || commandStarting) return;
+    commandStarting = true;
+    try {
+      if (resumeCommand) {
+        if (!pageApi.commands) throw new Error("宿主不支持页面命令进度，请升级宿主");
+        var claim = await pageApi.commands.claim(resumeCommand.requestId, resumeCommand.resumeToken);
+        if (!claim.accepted) return;
+        activeCommand = {requestId: resumeCommand.requestId, resumeToken: claim.resumeToken, videoId: resumeCommand.videoId};
+      }
+      await runCapture(resumeCommand ? resumeCommand.videoId : currentVideoID(), true);
+    } catch (error) {
+      installButton();
+      updateStatus("自动重试失败，请从软件重新执行抓取并下载");
+    } finally { commandStarting = false; }
+  }
+}
+
+pageApi.onMessage(function (message) {
+  receiveCommand(message).catch(function () { /* Disconnected or already-finished command; host exposes its status. */ });
 });
 
-automaticRetry = consumeAutomaticRetry();
-if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", installButton, {once: true});
-else installButton();
+document.addEventListener("yt-navigate-start", resetForPageNavigation, true);
+document.addEventListener("yt-navigate-finish", schedulePlayerAnnouncement, true);
+document.addEventListener("yt-page-data-updated", schedulePlayerAnnouncement, true);
+document.addEventListener("loadedmetadata", schedulePlayerAnnouncement, true);
+window.addEventListener("pagehide", stopPlayerAnnouncement);
+window.addEventListener("pageshow", function (event) {
+  if (event.persisted) {
+    resetForPageNavigation();
+    schedulePlayerAnnouncement();
+  }
+});
+
+automaticRetryPending = consumeAutomaticRetry();
+if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", initializeControls, {once: true});
+else void initializeControls();

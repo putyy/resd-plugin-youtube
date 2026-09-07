@@ -1,42 +1,42 @@
 # YouTube 插件
 
-`res-downloader` 的 YouTube 视频详情页抓取插件。
-
-## 实现方式
-
-YouTube 页面上的 `<video src="blob:...">` 是 MediaSource 的页面内句柄，不是可直接下载的视频地址。本插件不执行 YouTube 播放器的签名解密算法，而是组合两种捕获方式：
-
-1. 从详情页 HTML 或 `youtubei/v1/player` 响应读取视频标题、封面、视频 ID、渐进式/分离式格式和 HLS 清单。
-2. 用插件关联表登记媒体身份与逻辑视频资源。
-3. 观察浏览器实际发出的 `googlevideo.com/videoplayback` 请求，复用浏览器已经完成签名和 `n` 参数变换后的地址。
-4. 删除 `range`、`rn`、`rbuf` 等仅属于当前播放分片的参数，得到可由宿主重新执行 Range 下载的完整轨道地址。
-5. 下载视频轨和音频轨，并通过 FFmpeg 无损封装为 MP4 或 MKV。
-
-当页面只暴露 SABR 时，插件会在 `document-start` Hook `MediaSource` / `SourceBuffer.appendBuffer()`，得到 YouTube 播放器已经解包的原始媒体分片。用户点击页面右下角的“抓取视频”后，脚本会自动跳转到尚未加载的时间区间，将音视频分片分别写入宿主 Capture Store；新的 MP4/WebM 初始化段会重置对应轨道，保证缓存从有效容器边界开始。页面分片按 16 MiB 合批写入，减少桥接和磁盘同步开销。完整覆盖后资源会自动进入下载队列，并由 FFmpeg 合并。这条路径不需要理解 SABR/UMP 协议，也不是屏幕录制或重新编码。
-
-这种方式不依赖经常变化的 YouTube 播放器混淆代码。插件不会保存 Cookie、Authorization 或页面 Blob。
+`res-downloader` 的 YouTube 插件（`official.youtube`），支持普通视频详情页和 Shorts，识别音视频轨并通过 FFmpeg 合并下载。需要 FFmpeg 6.0 或更高版本。
 
 ## 使用
 
-- 打开 `https://www.youtube.com/watch?v=...` 详情页。
-- 普通媒体地址会在播放几秒后自动识别；如果资源一直等待轨道，点击页面右下角的“抓取视频”。
-- 如果当前页面的播放器轨道尚未与页面 Hook 连接，插件会自动刷新并重试一次，不需要再次点击。
-- 播放器唤醒和宿主缓存连接都有超时保护，不会无限停留在 `正在抓取 0%`。
-- 在 YouTube 站内切换视频时会淘汰上一视频的轨道记录；自动重连会立即刷新，不再等待旧抓取队列。
-- 自动抓取期间不要手动拖动进度条；插件完成后会恢复原播放位置。
-- 抓取完成后会自动创建下载任务，可直接在 `res-downloader` 的下载任务页查看进度。
-- 如果切换过清晰度，插件会保留浏览器实际加载过的多个视频轨；插件设置可选择最高或最低已捕获画质。
+1. 安装插件后刷新 YouTube 详情页，播放视频，等待软件识别标题和资源。
+2. 有完整媒体地址时可直接下载；需要从播放器补齐分片时，在对应资源的操作菜单中选择“抓取并下载”。
+3. 在软件资源列表查看抓取进度和错误，完成后在下载任务页查看下载与合并进度。
 
-目前面向普通 VOD 详情页。插件支持浏览器暴露的普通 `videoplayback`、VOD HLS，以及通过 MediaSource 自动补齐的 SABR 播放分片。自动补齐速度受 YouTube 缓冲策略和网络影响；直播、DRM、付费/会员内容、服务端插播广告以及浏览器当前账号无权播放的内容不在支持范围内。签名地址过期后，需要重新打开详情页并播放几秒以刷新。
+抓取期间必须停留在对应视频：不要关闭、手动刷新、拖动进度条或上下滑切换。显示“抓取完成，已加入下载任务”后即可离开页面，再抓取下一条 Shorts。列表提前出现下一条视频不代表其分片已完整。
 
-## 开发与校验
+从 YouTube 首页站内进入详情页后，若没有操作入口，请刷新目标页面一次。抓取速度受播放器缓冲策略和网络影响；部分停滞情况会自动刷新重试，每次抓取最多一次。
 
-在 `res-downloader` 项目根目录执行：
+## 设置
+
+- **注入下载按钮**：默认关闭，页面不显示插件按钮、进度或提示，使用软件入口操作。开启后，页面提供抓取进度和取消入口；从页面按钮启动时，抓取进度在页面显示，入队后的任务在软件显示。请在空闲时修改，保存后刷新详情页。
+- **下载画质**：默认选择最高已捕获画质，也可选择最低；可用画质取决于浏览器实际加载的轨道。
+
+## 说明与限制
+
+- 普通详情页和 Shorts 均可复用预加载分片，减少重复加载；无法复用时重新补齐。预加载暂存每页面合计最多 128 MiB、单轨最多 64 MiB；单轨指独立视频流或音频流。按实际使用占用，不是文件大小或浏览器总内存上限。
+- 仅支持可正常播放的普通点播内容；直播、DRM、付费/会员内容、服务端插播广告和无权访问的内容不在支持范围内。页面主线程无法关联的媒体源（如 Worker 内的 MSE）不支持此抓取路径。
+- 安装、重载插件后需刷新详情页。媒体地址过期时，重新打开页面并播放后再试。
+- 不要同时通过多个页面按钮抓取同一视频。宿主没有抓取命令取消按钮；需要页面取消入口时，请提前开启“注入下载按钮”。
+- 浏览器控制台始终输出带 `[res-downloader][YouTube]` 前缀的状态。反馈问题请提供软件错误和插件诊断，不要分享 Cookie、账号或带签名的完整网络地址。
+
+## 开发
+
+在 `res-downloader` 项目根目录执行，安装包输出到 `dist/plugin.zip`：
 
 ```bash
 go run main.go plugin lint ./plugins/resd-plugin-youtube
 go run main.go plugin replay ./plugins/resd-plugin-youtube ./plugins/resd-plugin-youtube/fixtures/video-detail.json
+go run main.go plugin replay ./plugins/resd-plugin-youtube ./plugins/resd-plugin-youtube/fixtures/video-detail-progressive.json
+go run main.go plugin replay ./plugins/resd-plugin-youtube ./plugins/resd-plugin-youtube/fixtures/video-detail-sabr.json
+go run main.go plugin replay ./plugins/resd-plugin-youtube ./plugins/resd-plugin-youtube/fixtures/shorts-detail.json
+node --test ./plugins/resd-plugin-youtube/tests/*.test.js
 go run main.go plugin pack ./plugins/resd-plugin-youtube
 ```
 
-需要 FFmpeg 6.0 或更高版本。
+`fixtures/` 为脱敏回放输入，其中 SABR 与 Shorts 样例是合成数据；`tests/` 包含插件和页面逻辑用例，不随安装包分发。静态检查或离线测试不能替代实际使用验证：安装后需手动检查普通详情页及连续 Shorts 的识别、可用预览、抓取进度、下载合并和成品音画同步。

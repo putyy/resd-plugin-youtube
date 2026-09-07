@@ -141,14 +141,38 @@ function extractPlayerResponse(html) {
   return null;
 }
 
+function youtubeOrigin(value) {
+  // Match browser origin serialization, without treating different subdomains or
+  // non-default ports as the same origin. Goja does not provide the browser URL API.
+  var source = stringValue(value);
+  if (/[\u0000-\u0020\u007f]/.test(source)) return "";
+  var match = /^https:\/\/((?:www\.|m\.)?youtube\.com)(?::443)?$/i.exec(source);
+  return match ? "https://" + match[1].toLowerCase() : "";
+}
+
+function youtubePage(value) {
+  var source = stringValue(value);
+  if (/[\u0000-\u0020\u007f]/.test(source)) return null;
+  var authority = /^([^/]+:\/\/[^/?#]+)([/?#].*)?$/.exec(source);
+  var origin = authority && youtubeOrigin(authority[1]);
+  if (!origin) return null;
+  // Only the authority is case-insensitive. Paths and video IDs remain exact.
+  var match = /^(\/watch|\/shorts\/([A-Za-z0-9_-]{11})\/?)(?:\?[^#]*)?(?:#.*)?$/.exec(authority[2] || "");
+  if (!match) return null;
+  var videoID = match[2] || queryValue(source, "v");
+  return /^[A-Za-z0-9_-]{11}$/.test(videoID) ? {origin: origin, videoId: videoID, shorts: !!match[2]} : null;
+}
+
 function youtubeVideoID(value) {
-  var direct = queryValue(value, "v");
-  if (/^[A-Za-z0-9_-]{11}$/.test(direct)) return direct;
-  var shortMatch = /youtu\.be\/([A-Za-z0-9_-]{11})(?:[/?#]|$)/i.exec(String(value || ""));
+  var page = youtubePage(value);
+  if (page) return page.videoId;
+  var shortMatch = /^https:\/\/youtu\.be\/([A-Za-z0-9_-]{11})(?:[/?#]|$)/i.exec(String(value || ""));
   return shortMatch ? shortMatch[1] : "";
 }
 
-function canonicalPageURL(videoID) {
+function canonicalPageURL(videoID, pageURL) {
+  var page = youtubePage(pageURL);
+  if (page && page.shorts && page.videoId === videoID) return page.origin + "/shorts/" + videoID;
   return "https://www.youtube.com/watch?v=" + videoID;
 }
 
@@ -386,6 +410,10 @@ function directURLIsReady(url) {
   return !!safeGooglevideoURL(url) && !queryValue(url, "n") && queryValue(url, "sabr") !== "1";
 }
 
+function captureActions(videoID) {
+  return /^[A-Za-z0-9_-]{11}$/.test(videoID) ? [{id: "capture-download", data: {videoId: videoID}}] : [];
+}
+
 function playerResource(playerResponse, request, api) {
   if (!playerResponse || typeof playerResponse !== "object") return null;
   var playability = playerResponse.playabilityStatus || {};
@@ -442,7 +470,7 @@ function playerResource(playerResponse, request, api) {
 
   if (!registered && !tracks.length) {
     if (hasSABR) logOnce(api, "sabr-only:" + videoID, "SABR-only player response observed; no ordinary downloadable media URL was exposed.");
-    return null;
+    if (!hasSABR) return null;
   }
   var title = stringValue(details.title) || textValue(microformat.title) || "YouTube 视频 " + videoID;
   var author = stringValue(details.author) || stringValue(microformat.ownerChannelName);
@@ -457,6 +485,7 @@ function playerResource(playerResponse, request, api) {
     primaryType: "video",
     traits: traits,
     title: title.slice(0, 500),
+    actions: captureActions(videoID),
     coverUrl: thumbnailURL(playerResponse),
     tracks: tracks,
     requiredTracks: hlsURL ? ["video"] : (splitTracks ? ["video", "audio"] : ["video"]),
@@ -467,7 +496,7 @@ function playerResource(playerResponse, request, api) {
       author: author,
       lengthSeconds: duration
     },
-    source: {pageUrl: canonicalPageURL(videoID), domain: "youtube.com"}
+    source: {pageUrl: canonicalPageURL(videoID, request && request.url), domain: "youtube.com"}
   };
   if (hlsURL) {
     resource.preview = {renderer: "video", mode: "proxy", mime: "application/vnd.apple.mpegurl", trackId: "hls"};
@@ -496,6 +525,7 @@ function mediaResource(url, request, ref) {
   var expiration = expiryMillis(url);
   var resource = {
     groupKey: targetGroup,
+    actions: captureActions(videoID),
     kind: "media.video",
     primaryType: "video",
     traits: ["multiTrack", "mergeRequired"],
@@ -525,7 +555,8 @@ function isPlayerRequest(request) {
 function isWatchRequest(request) {
   var host = hostname(request && request.host);
   var path = String(request && request.path || "");
-  return (host === "youtube.com" || host === "www.youtube.com" || host === "m.youtube.com") && path.indexOf("/watch") === 0;
+  return (host === "youtube.com" || host === "www.youtube.com" || host === "m.youtube.com") &&
+    (/^\/watch(?:[?#]|$)/.test(path) || /^\/shorts\/[A-Za-z0-9_-]{11}\/?(?:[?#]|$)/.test(path));
 }
 
 function isGooglevideoRequest(request) {
@@ -581,7 +612,10 @@ function captureTrack(value, videoID, hasAudio) {
   var captureKey = stringValue(value.captureKey);
   var mime = mimeOnly(value.mime);
   var index = value.index === 0 ? "0" : String(value.index || "");
-  if (!role || !/^youtube:[A-Za-z0-9_-]{11}:mse:[0-3]$/.test(captureKey)) return null;
+  var size = numberValue(value.size);
+  var keyMatch = /^youtube:([A-Za-z0-9_-]{11}):mse:([0-3])(?::[a-f0-9]{32}:[1-9][0-9]{0,8})?$/.exec(captureKey);
+  if (!role || !keyMatch || keyMatch[1] !== videoID) return null;
+  if (!/^[0-3]$/.test(index) || keyMatch[2] !== index || size <= 0 || Math.floor(size) !== size) return null;
   if (captureKey.indexOf("youtube:" + videoID + ":mse:") !== 0) return null;
   if ((role === "video" && mime.indexOf("video/") !== 0) || (role === "audio" && mime.indexOf("audio/") !== 0)) return null;
   var id = role === "video" && !hasAudio ? "muxed-capture-" + index : "capture-" + role + "-" + index;
@@ -592,18 +626,81 @@ function captureTrack(value, videoID, hasAudio) {
     captureKey: captureKey,
     mime: mime,
     extension: extensionFor(mime, role),
-    size: numberValue(value.size),
+    size: size,
     quality: "浏览器捕获",
     codecs: codecsFromMime(stringValue(value.mime))
   };
 }
 
-function onPageMessage(message, context, api) {
-  if (!message || message.type !== "capture-complete") return {ok: false, error: "unsupported message"};
+function captureMessageValidation(message, context) {
+  var videoID = stringValue(message && message.videoId);
+  var page = youtubePage(message && message.pageUrl);
+  var origin = youtubeOrigin(context && context.origin);
+  var checks = {
+    contextPresent: !!context && typeof context === "object",
+    scriptMatches: !!context && context.scriptId === "media-source-capture",
+    pageParsed: !!page,
+    videoIdValid: /^[A-Za-z0-9_-]{11}$/.test(videoID),
+    videoMatches: !!page && page.videoId === videoID,
+    originValid: !!origin,
+    originMatches: !!page && !!origin && page.origin === origin
+  };
+  var code = !checks.contextPresent ? "context_missing" :
+    !checks.scriptMatches ? "script_mismatch" :
+    !checks.pageParsed ? "page_invalid" :
+    !checks.videoIdValid ? "video_id_invalid" :
+    !checks.videoMatches ? "video_mismatch" :
+    !checks.originValid ? "origin_invalid" :
+    !checks.originMatches ? "origin_mismatch" : "";
+  return {code: code, checks: checks};
+}
+
+function captureValidationReply(validation, api) {
+  var errors = {
+    context_missing: "页面会话上下文缺失，请重新加载插件并刷新详情页",
+    script_mismatch: "页面脚本不匹配，请重新安装插件并刷新详情页",
+    page_invalid: "视频页面地址无效，请打开对应详情页后重试",
+    video_id_invalid: "抓取消息中的视频 ID 无效，请刷新详情页后重试",
+    video_mismatch: "抓取视频与页面视频不一致，请打开对应视频后重试",
+    origin_invalid: "页面会话来源无效，请刷新详情页后重试",
+    origin_mismatch: "抓取页面与会话来源不一致，请刷新详情页后重试"
+  };
+  // Never return/log raw URLs, IDs, context, capture keys, or command tokens.
+  var data = {captureProtocol: "capture-validation-v1", validation: {code: validation.code, checks: validation.checks}};
+  if (validation.code) logOnce(api, "capture-validation:" + validation.code, "Capture message validation failed: " + JSON.stringify(data.validation));
+  return validation.code ? {ok: false, error: errors[validation.code], data: data} : {ok: true, data: data};
+}
+
+function pagePlayerResource(message, context) {
   var videoID = stringValue(message.videoId);
-  if (!/^[A-Za-z0-9_-]{11}$/.test(videoID) || youtubeVideoID(context && context.pageUrl) !== videoID) {
-    return {ok: false, error: "video id is invalid"};
+  if (captureMessageValidation(message, context).code ||
+      typeof message.title !== "string" || !message.title.trim() || message.title.length > 500 ||
+      typeof message.lengthSeconds !== "number" || !isFinite(message.lengthSeconds) || message.lengthSeconds <= 0) return null;
+  return {
+    groupKey: groupKey(videoID), kind: "media.video", primaryType: "video",
+    title: message.title.trim(), tracks: [], requiredTracks: ["video"], capabilities: ["download"],
+    actions: captureActions(videoID),
+    metadata: {platform: "youtube", "youtube.videoId": videoID, lengthSeconds: message.lengthSeconds},
+    source: {pageUrl: message.pageUrl, domain: "youtube.com"}
+  };
+}
+
+function onPageMessage(message, context, api) {
+  if (message && message.type === "player-ready") {
+    var announced = pagePlayerResource(message, context);
+    if (!announced) return {ok: false, error: "invalid player resource"};
+    // Publish only metadata/actions. Existing observed tracks are merged, never replaced,
+    // and an announcement must not enqueue a download without a user command.
+    return {ok: true, data: {accepted: true}, resources: [announced]};
   }
+  if (message && message.type === "page-ready") {
+    return {ok: true, data: {injectDownloadButton: !!(context.settings && context.settings.injectDownloadButton === true)}};
+  }
+  if (!message || (message.type !== "capture-complete" && message.type !== "capture-validate")) return {ok: false, error: "unsupported message"};
+  var validation = captureMessageValidation(message, context);
+  if (validation.code || message.type === "capture-validate") return captureValidationReply(validation, api);
+  var videoID = stringValue(message.videoId);
+  var pageURL = message.pageUrl;
   var inputTracks = Array.isArray(message.tracks) ? message.tracks.slice(0, 4) : [];
   var hasAudio = false;
   for (var inputIndex = 0; inputIndex < inputTracks.length; inputIndex++) {
@@ -627,15 +724,19 @@ function onPageMessage(message, context, api) {
     primaryType: "video",
     traits: hasAudio ? ["multiTrack", "mergeRequired"] : [],
     title: (stringValue(message.title) || "YouTube 视频 " + videoID).slice(0, 500),
+    actions: captureActions(videoID),
+    // Replace expired network-link lifetime; Capture Store still validates cache availability.
+    lifecycle: {expiresAt: Date.now() + 24 * 60 * 60 * 1000},
     tracks: tracks,
     requiredTracks: hasAudio ? ["video", "audio"] : ["video"],
     capabilities: ["download"],
     metadata: {
       platform: "youtube",
       "youtube.videoId": videoID,
-      "youtube.captureMode": "media-source"
+      "youtube.captureMode": "media-source",
+      "youtube.captureTrackIds": tracks.map(function (track) { return track.id; })
     },
-    source: {pageUrl: canonicalPageURL(videoID), domain: "youtube.com"}
+    source: {pageUrl: canonicalPageURL(videoID, pageURL), domain: "youtube.com"}
   };
   logOnce(api, "capture-complete:" + videoID, "MediaSource capture completed with " + tracks.length + " track(s).");
   return {ok: true, data: {accepted: true}, resources: [resource], autoDownload: true};
@@ -678,6 +779,13 @@ function compatibleAudio(tracks, video, selectedIDs, lowest) {
 function createDownloadPlan(input) {
   var resource = input.resource || {};
   var tracks = resource.tracks || [];
+  // Completed browser capture should not fall back to previously observed, possibly expired URLs.
+  if ((resource.metadata || {})["youtube.captureMode"] === "media-source") {
+    var capturedIDs = (resource.metadata || {})["youtube.captureTrackIds"];
+    tracks = tracks.filter(function (track) {
+      return track.executor === "capture-file" && (!Array.isArray(capturedIDs) || capturedIDs.indexOf(track.id) >= 0);
+    });
+  }
   var options = input.options || {};
   var settings = options.settings || {};
   var selectedIDs = Array.isArray(options.selectedTrackIds) ? options.selectedTrackIds : [];

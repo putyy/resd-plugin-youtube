@@ -1,0 +1,19 @@
+{
+  "observation": {
+    "stage": "response",
+    "request": {
+      "method": "GET",
+      "url": "https://www.youtube.com/shorts/sampleVid01",
+      "host": "www.youtube.com",
+      "path": "/shorts/sampleVid01",
+      "headers": {}
+    },
+    "response": {
+      "statusCode": 200,
+      "headers": {"Content-Type": ["text/html"]},
+      "contentType": "text/html",
+      "body": "<html><head><script>var ytInitialPlayerResponse = {\"playabilityStatus\":{\"status\":\"OK\"},\"videoDetails\":{\"videoId\":\"sampleVid01\",\"title\":\"Synthetic Shorts fixture\",\"lengthSeconds\":\"16\"},\"streamingData\":{\"serverAbrStreamingUrl\":\"https://r1---sn-example.googlevideo.com/videoplayback?sabr=1\"}};</script></head></html>"
+    }
+  },
+  "expected": {"resourceCount": 1, "decision": "continue"}
+}
