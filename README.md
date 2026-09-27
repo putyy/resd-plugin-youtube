@@ -2,7 +2,7 @@
 
 [中文](README.md) | [English](README-EN.md)
 
-`res-downloader` 的 YouTube 视频插件。
+[res-downloader](https://github.com/putyy/res-downloader) 的 YouTube 视频插件。
 
 ## 功能
 
