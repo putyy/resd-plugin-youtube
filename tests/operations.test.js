@@ -30,8 +30,9 @@ function pageHarness() {
   SourceBuffer.prototype.changeType = function () {};
   SourceBuffer.prototype.abort = function () {};
   const reports = [];
-  const claims = [];
   const announcements = [];
+  const operationStates = [];
+  const documentListeners = new Map();
   const elements = [];
   const roots = [];
   const logs = [];
@@ -47,7 +48,10 @@ function pageHarness() {
     console: Object.fromEntries(['info', 'warn', 'error', 'log'].map(level =>
       [level, message => logs.push({level, message})])),
     window: {MediaSource, SourceBuffer, addEventListener() {}},
-    document: {readyState: 'loading', addEventListener() {},
+    document: {readyState: 'loading', addEventListener(name, callback) {
+      if (!documentListeners.has(name)) documentListeners.set(name, []);
+      documentListeners.get(name).push(callback);
+    },
       documentElement: {appendChild(node) { roots.push(node); }},
       createElement(tag) {
         const node = {tag, style: {}, children: [], listeners: {},
@@ -69,18 +73,30 @@ function pageHarness() {
         announcements.push(message);
         return message.type === 'capture-validate' ? {ok: true, data: {captureProtocol: 'capture-validation-v1'}} : {ok: true};
       },
-      commands: {
-        async claim(id) { claims.push(id); return {accepted: true, resumeToken: 'fixture-token'}; },
-        async report(id, report) { reports.push({id, ...report}); },
+      operations: {
+        handle() { return () => {}; },
+        hasPendingReload() { return false; },
+        async setState(state) { operationStates.push(state); return {revision: 'fixture-revision'}; },
       },
     },
   });
   const source = fs.readFileSync(path.join(__dirname, '../page/capture.js'), 'utf8');
   // Browser injection wraps the file in an async function; keep its early-return syntax.
   vm.runInContext('(async function(){' + source + `
-    this.receive = receiveCommand;
+    this.receive = async function(request) {
+      var context = {input: request.input, executionId: request.executionId, signal: request.signal, reload: request.reload, reloadCount: request.reloadCount || 0,
+        report: async function(progress) { return this.recordProgress(progress); }.bind(this)};
+      try {
+        var result = await receiveOperation(context);
+        this.recordResult(result);
+      } catch (error) { this.recordFailure(error); }
+    };
     this.setCapture = function(fn){runCapture=fn;};
-    this.runPageCapture = function(){return runCapture();};
+    this.runPageCapture = function(resumed){return runCapture(undefined, resumed);};
+    this.consumeRetry = consumeAutomaticRetry;
+    this.scheduleRetry = scheduleAutomaticRetry;
+    this.retryAllowed = canRetryCapture;
+    this.setRetryPending = function(value){automaticRetryPending=value;};
     this.getButtonDefault = function(){return injectDownloadButton;};
     this.announcement = playerAnnouncement;
     this.announce = schedulePlayerAnnouncement;
@@ -90,6 +106,7 @@ function pageHarness() {
     this.initialize = initializeControls;
     this.getUI = function(){return ui;};
     this.isRunning = function(){return captureRunning;};
+    this.getOperation = function(){return activeOperation;};
     this.setStatus = updateStatus;
     this.loadRange = loadAround;
     this.setLoadRange = function(fn){loadAround = fn;};
@@ -104,7 +121,6 @@ function pageHarness() {
     this.seekCapture = seekForCapture;
     this.recoverPlayback = recoverCapturePlayback;
     this.recoveryAnchor = recoveryAnchor;
-    this.canRetry = canRetryCapture;
     this.startPlayback = startCapturePlayback;
     this.clearBuffers = clearBufferedMedia;
     this.diagnostics = logCaptureDiagnostics;
@@ -138,8 +154,6 @@ function pageHarness() {
     this.safeFailure = safeCaptureFailure;
     this.validateTarget = validateCaptureTarget;
     this.bridgeError = captureBridgeError;
-    this.scheduleRetry = scheduleAutomaticRetry;
-    this.consumeRetry = function(){automaticRetryPending = consumeAutomaticRetry(); return automaticRetryPending;};
     this.addBuffer = function(){return registerBuffer({}, 'video/mp4');};
     this.prepareLoading = function(driver) {
       records = [driver.record];
@@ -162,22 +176,20 @@ function pageHarness() {
       };
       clearBufferedMedia = async function() {};
       loadAround = async function() {return [[0, 60]];};
-      completeCapture = async function() {};
+      completeCapture = async function() {return {type: "capture-complete"};};
       currentTitle = function() {return 'Capture fixture';};
       seek = function() {};
     };
-    this.prepareRetry = function() {
-      automaticRetryPending = true;
-      retryCommand = {requestId: 'b'.repeat(32), resumeToken: 'fixture-token', videoId: 'sampleVid01'};
-      schedulePlayerAnnouncement = function() {};
-    };
   }).call(this)`, context);
-  return {context, reports, claims, announcements, playerData, media, elements, roots, logs, aborted};
+  context.recordProgress = progress => reports.push({state: 'running', progress});
+  context.recordResult = result => { if (result?.data) announcements.push(result.data); reports.push({state: 'completed', progress: 100}); };
+  context.recordFailure = error => reports.push({state: /取消|页面已切换/.test(error.message) ? 'cancelled' : 'failed', });
+  const dispatchDocument = name => { for (const listener of documentListeners.get(name) || []) listener(); };
+  return {context, reports, announcements, operationStates, dispatchDocument, playerData, media, elements, roots, logs, aborted};
 }
 
 const command = (videoId = 'sampleVid01') => ({
-  protocol: 1, type: 'resource-action', actionId: 'capture-download', requestId: 'a'.repeat(32),
-  data: {videoId}, resource: {id: 'resource-fixture', groupKey: 'youtube:' + videoId},
+  input: {videoId}, executionId: 'a'.repeat(32), signal: new AbortController().signal,
 });
 
 test('preflight failure is reported before player mutation or cache operations and preserves old caches', async () => {
@@ -201,7 +213,6 @@ test('preflight failure is reported before player mutation or cache operations a
   assert.equal(loads, 0);
   assert.equal(aborted.length, 0);
   assert.equal(reports.at(-1).state, 'failed');
-  assert.ok(reports.at(-1).message.includes('抓取页面与会话来源不一致'));
   assert.ok(logs.some(entry => entry.message.includes('origin_mismatch')));
   assert.ok(logs.every(entry => !entry.message.includes('fixture-private-token')));
 });
@@ -272,25 +283,6 @@ test('capture rejection logs only recognized codes and boolean checks, even for 
   }
 });
 
-test('mismatching video is rejected before any claim or capture', async () => {
-  const {context, reports, claims} = pageHarness();
-  context.setCapture(async () => { assert.fail('wrong video captured'); });
-  await context.receive(command('otherVid001'));
-  assert.equal(claims.length, 0);
-  assert.equal(reports[0].state, 'rejected');
-  assert.equal(context.getButtonDefault(), false);
-});
-
-test('matching command is claimed once and duplicate delivery cannot toggle capture', async () => {
-  const {context, claims} = pageHarness();
-  let captures = 0;
-  context.setCapture(async videoId => { assert.equal(videoId, 'sampleVid01'); captures++; });
-  await context.receive(command());
-  await context.receive(command());
-  assert.equal(claims.length, 1);
-  assert.equal(captures, 1);
-});
-
 for (const [label, errorMessage, terminal] of [
   ['completion', null, 'completed'],
   ['failure', 'fixture capture error', 'failed'],
@@ -313,17 +305,7 @@ for (const [label, errorMessage, terminal] of [
   });
 }
 
-test('disabled page UI stays absent when automatic retry cannot reclaim its command', async () => {
-  const {context, elements, roots} = pageHarness();
-  context.prepareRetry();
-  context.pageApi.commands.claim = async () => { throw new Error('fixture lease expired'); };
-  await context.initialize();
-  assert.equal(context.getUI(), null);
-  assert.equal(elements.length, 0);
-  assert.equal(roots.length, 0);
-});
-
-test('enabled page UI retains controls and completion progress for desktop capture', async () => {
+test('enabled page UI returns to idle after successful desktop capture', async () => {
   const {context, reports, roots} = pageHarness();
   context.prepareCapture(true);
   context.installControls();
@@ -332,8 +314,8 @@ test('enabled page UI retains controls and completion progress for desktop captu
   assert.equal(roots.length, 1);
   assert.equal(ui.button.textContent, '抓取视频');
   assert.equal(typeof ui.button.listeners.click, 'function');
-  assert.equal(ui.status.textContent, '抓取完成，已加入下载任务');
-  assert.equal(ui.progress.style.width, '100%');
+  assert.equal(ui.status.textContent, '自动加载完整音视频分片');
+  assert.equal(ui.progress.style.width, '0%');
   assert.equal(reports.at(-1).state, 'completed');
 });
 
@@ -344,7 +326,7 @@ for (const showUI of [false, true]) {
     await context.receive(command());
     assert.ok(logs.some(entry => entry.message.includes('开始抓取')));
     assert.ok(logs.some(entry => entry.message.includes('正在抓取 0%')));
-    assert.ok(logs.some(entry => entry.message.includes('抓取完成，已加入下载任务')));
+    assert.ok(logs.some(entry => entry.message.includes('抓取完成，正在提交结果')));
     assert.ok(logs.every(entry => entry.message.startsWith('[res-downloader][YouTube] ')));
     assert.ok(logs.every(entry => !entry.message.includes('fixture-token')));
   });
@@ -370,7 +352,6 @@ test('console errors never contain raw exceptions or bridge secrets', async () =
   await context.receive(command());
   assert.ok(logs.some(entry => entry.level === 'error' && entry.message.includes('抓取失败')));
   assert.ok(logs.every(entry => !/fixture-token|https:|fixture-secret/.test(entry.message)));
-  assert.ok(reports.at(-1).message.includes(sensitiveError));
 });
 
 test('console cancellation uses warning level', async () => {
@@ -440,7 +421,6 @@ test('cache connection failures stop capture before buffer clearing and never re
   context.pageApi.capture.start = async () => { throw new Error('fixture-token connection denied'); };
   await context.receive(command());
   assert.equal(reports.at(-1).state, 'failed');
-  assert.ok(reports.at(-1).message.includes('连接宿主缓存失败'));
   assert.ok(!logs.some(entry => /清理播放器缓冲|重新连接播放器/.test(entry.message)));
   assert.ok(logs.some(entry => entry.message.endsWith('抓取失败：连接宿主缓存失败')));
   assert.ok(logs.every(entry => !entry.message.includes('fixture-token')));
@@ -637,48 +617,6 @@ test('navigation while verifying the alternate position cannot seek the next Sho
   assert.deepEqual(state.moves, [10.25]);
 });
 
-test('head timeout with 38 percent tail coverage still schedules only one automatic reload', async () => {
-  const {context, reports, announcements} = pageHarness();
-  const scheduled = [];
-  let reloads = 0;
-  const nativeTimeout = context.setTimeout;
-  context.setTimeout = (callback, milliseconds) => {
-    if (milliseconds === 150) {scheduled.push(callback); return 0;}
-    return nativeTimeout(callback, milliseconds);
-  };
-  context.location.reload = () => {reloads++;};
-  context.prepareCapture(false);
-  context.setLoadRange(async () => {
-    context.setStatus('正在抓取 38%', 38);
-    throw new Error('目标区间加载超时');
-  });
-  await context.receive(command());
-  assert.equal(scheduled.length, 1);
-  assert.ok(reports.some(report => report.message === '正在重新连接播放器…'));
-  assert.ok(!reports.some(report => report.state === 'completed' || report.state === 'failed'));
-  assert.ok(!announcements.some(message => message.type === 'capture-complete'));
-  scheduled[0]();
-  assert.equal(reloads, 1);
-  assert.equal(context.consumeRetry(), true);
-  assert.equal(context.scheduleRetry(true), false);
-});
-
-test('retry eligibility uses the unresolved head gap and preserves cache-error exclusions', () => {
-  const {context} = pageHarness();
-  for (const reason of ['目标区间加载超时', '播放器定位失败，请刷新详情页后重试',
-    '播放器定位恢复超时，请刷新详情页后重试']) {
-    assert.equal(context.canRetry(reason, 0), true);
-    assert.equal(context.canRetry(reason, 10), false);
-    assert.equal(context.canRetry(reason, null), false);
-  }
-  for (const reason of ['连接宿主缓存失败', '写入宿主缓存失败', '已取消',
-    '清理播放器缓冲失败，请刷新详情页后重试', '播放器无法开始播放，请先手动播放视频后重试']) {
-    assert.equal(context.canRetry(reason, 0), false);
-  }
-  assert.equal(context.safeFailure(new Error('播放器定位恢复超时，请刷新详情页后重试')),
-    '抓取失败：播放器定位恢复超时，请刷新详情页后重试');
-});
-
 for (const fail of [false, true]) {
   test('capture restores paused and loop state on ' + (fail ? 'failure' : 'success'), async () => {
     const {context, media, reports} = pageHarness();
@@ -773,97 +711,6 @@ test('diagnostic snapshots include only bounded numeric state and fixed role lab
   assert.equal(snapshot.tracks[0].bytes, 42);
 });
 
-test('stored continuation is consumed once; only a new run gets another retry allowance', () => {
-  const {context} = pageHarness();
-  assert.equal(context.scheduleRetry(), true);
-  assert.equal(context.consumeRetry(), true);
-  assert.equal(context.scheduleRetry(true), false);
-  assert.equal(context.consumeRetry(), false);
-  assert.equal(context.scheduleRetry(false), true);
-});
-
-for (const previousFailed of [false, true]) {
-  for (const nextVideoID of ['sampleVid01', 'otherVid001']) {
-    test('each new Shorts command gets one retry after a resumed run: ' + previousFailed + '/' + nextVideoID, async () => {
-      const {context, media, playerData, reports, claims} = shortsHarness();
-      // The neighbouring source already exists before capturing the first clip.
-      const nextSource = new context.window.MediaSource();
-      nextSource.addSourceBuffer('video/mp4').appendBuffer(new Uint8Array([0,0,0,8,102,116,121,112,0,0,0,8,109,111,111,118]));
-      const nextURL = context.URL.createObjectURL(nextSource);
-      const scheduled = [];
-      const nativeTimeout = context.setTimeout;
-      context.setTimeout = (callback, delay) => {
-        if (delay === 150) { scheduled.push(callback); return 0; }
-        return nativeTimeout(callback, delay);
-      };
-      context.location.reload = () => {};
-      context.prepareCapture(false);
-      context.prepareRetry();
-      if (previousFailed) context.setLoadRange(async () => { throw new Error('等待新的媒体分片超时'); });
-      await context.initialize();
-      assert.equal(reports.at(-1).state, previousFailed ? 'failed' : 'completed');
-      assert.equal(scheduled.length, 0, 'resumed task must not refresh again');
-      const claimCount = claims.length;
-      await context.initialize();
-      assert.equal(claims.length, claimCount, 'continuation must not survive bootstrap');
-
-      if (nextVideoID !== 'sampleVid01') {
-        context.location.href = 'https://www.youtube.com/shorts/' + nextVideoID;
-        playerData.video_id = nextVideoID;
-        media.currentSrc = nextURL;
-        context.resetPage();
-      }
-      context.setLoadRange(async () => { throw new Error('等待新的媒体分片超时'); });
-      const next = {...command(nextVideoID), requestId: 'c'.repeat(32)};
-      await context.receive(next);
-      assert.equal(scheduled.length, 1, 'new command gets a fresh retry allowance');
-      const saved = JSON.parse(context.sessionStorage.getItem('__resDownloaderYoutubeCaptureRetry'));
-      assert.equal(saved.videoId, nextVideoID);
-      assert.equal(saved.command.videoId, nextVideoID);
-      assert.equal(saved.command.requestId, next.requestId);
-      assert.equal(reports.at(-1).state, 'running');
-      scheduled[0]();
-      assert.equal(context.consumeRetry(), true);
-      await context.initialize();
-      assert.equal(scheduled.length, 1, 'same command must stop after its single refresh');
-      assert.equal(reports.at(-1).id, next.requestId);
-      assert.equal(reports.at(-1).state, 'failed');
-      assert.ok(reports.at(-1).message.includes('等待新的媒体分片超时'));
-    });
-  }
-}
-
-test('a new page-button capture gets its own retry after an automatic continuation', async () => {
-  const {context} = pageHarness();
-  context.prepareCapture(true);
-  context.prepareRetry();
-  await context.initialize();
-  const scheduled = [];
-  const nativeTimeout = context.setTimeout;
-  context.setTimeout = (callback, delay) => {
-    if (delay === 150) { scheduled.push(callback); return 0; }
-    return nativeTimeout(callback, delay);
-  };
-  context.setLoadRange(async () => { throw new Error('等待新的媒体分片超时'); });
-  await context.runPageCapture();
-  assert.equal(scheduled.length, 1);
-  const saved = JSON.parse(context.sessionStorage.getItem('__resDownloaderYoutubeCaptureRetry'));
-  assert.equal(saved.command, null, 'old desktop command must not leak into a page-button retry');
-  assert.equal(context.consumeRetry(), true);
-  await context.initialize();
-  assert.equal(scheduled.length, 1);
-});
-
-test('failed continuation claims are consumed rather than retried on another initialization', async () => {
-  const {context} = pageHarness();
-  context.prepareRetry();
-  let claims = 0;
-  context.pageApi.commands.claim = async () => { claims++; return {accepted: false}; };
-  await context.initialize();
-  await context.initialize();
-  assert.equal(claims, 1);
-});
-
 test('safe console errors disclose exact known reasons but not appended private data', () => {
   const {context} = pageHarness();
   assert.equal(context.safeFailure(new Error('等待新的媒体分片超时')), '抓取失败：等待新的媒体分片超时');
@@ -883,6 +730,93 @@ test('ready player is announced with the page button disabled and deduplicated',
     assert.equal(announcements.length, 1);
     assert.equal(announcements[0].type, 'player-ready');
     assert.equal(announcements[0].videoId, 'sampleVid01');
+  } finally { context.stopAnnouncement(); }
+});
+
+test('capture accepts a loading page but still waits for the player and rejects DRM', async () => {
+  const {context, media, operationStates, announcements} = pageHarness();
+  assert.equal(operationStates.at(-1).ready, true, 'registered handlers accept requests before DOMContentLoaded');
+  media.readyState = 0;
+  media.duration = NaN;
+  const failures = [];
+  let waits = 0;
+  context.recordFailure = error => failures.push(error.message);
+  context.setWait(async () => { waits++; });
+  try {
+    context.announce();
+    assert.equal(operationStates.at(-1).ready, true);
+    assert.equal(announcements.length, 0);
+    await context.receive({...command(), reloadCount: 1});
+    assert.equal(waits, 100, 'capture enters the existing bounded player wait');
+    assert.equal(failures.at(-1), '播放器尚未准备完成');
+    media.mediaKeys = {};
+    await context.receive({...command(), reloadCount: 1});
+    assert.equal(failures.at(-1), '不支持受 DRM 保护的视频');
+    assert.equal(waits, 100, 'DRM is rejected before further waiting or capture');
+  } finally { context.stopAnnouncement(); }
+});
+
+test('loading-page admission retains wrong-video and busy-operation checks', async () => {
+  const {context, media} = pageHarness();
+  media.readyState = 0;
+  const failures = [];
+  context.recordFailure = error => failures.push(error.message);
+  let captures = 0;
+  let release;
+  context.setCapture(() => { captures++; return new Promise(resolve => { release = resolve; }); });
+  await context.receive(command('otherVid001'));
+  assert.equal(captures, 0);
+  const pending = context.receive(command());
+  await context.receive(command());
+  assert.equal(captures, 1);
+  assert.equal(failures.length, 2);
+  assert.ok(failures.every(message => message === '请打开对应视频并等待当前抓取结束'));
+  release({type: 'capture-complete'});
+  await pending;
+});
+
+test('durationchange resumes metadata publication after the bounded announcement window', async () => {
+  const {context, media, operationStates, announcements, dispatchDocument} = pageHarness();
+  operationStates.length = 0;
+  const timers = new Map();
+  let nextTimer = 0;
+  context.setTimeout = callback => { const id = ++nextTimer; timers.set(id, callback); return id; };
+  context.clearTimeout = id => timers.delete(id);
+  media.duration = NaN;
+  try {
+    context.announce();
+    for (let retry = 0; retry < 29; retry++) {
+      assert.equal(timers.size, 1);
+      const [id, callback] = timers.entries().next().value;
+      timers.delete(id);
+      callback();
+    }
+    assert.equal(timers.size, 0, 'the original 30 attempts finish without endless polling');
+    assert.equal(operationStates.length, 30);
+    assert.ok(operationStates.every(state => state.ready));
+    assert.equal(announcements.length, 0);
+    media.duration = 60;
+    dispatchDocument('durationchange');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(operationStates.at(-1).ready, true);
+    assert.equal(announcements.length, 1);
+    assert.equal(announcements[0].lengthSeconds, 60);
+    assert.equal(timers.size, 0);
+  } finally { context.stopAnnouncement(); }
+});
+
+test('navigation keeps operation admission closed until finish even when media events arrive', () => {
+  const {context, media, operationStates, dispatchDocument} = pageHarness();
+  media.duration = NaN;
+  try {
+    dispatchDocument('yt-navigate-start');
+    dispatchDocument('durationchange');
+    assert.equal(operationStates.at(-1).ready, false);
+    dispatchDocument('yt-navigate-finish');
+    assert.equal(operationStates.at(-1).ready, true);
+    context.location.href = 'https://www.youtube.com/';
+    dispatchDocument('yt-navigate-finish');
+    assert.equal(operationStates.at(-1).ready, false);
   } finally { context.stopAnnouncement(); }
 });
 
@@ -1042,7 +976,7 @@ test('preload eviction enforces total, track, count and chunk bounds and require
   assert.equal(context.preloadState(first).valid, false);
 });
 
-test('reuse initialization changes and source track replacement fail closed with bounded retry eligibility', () => {
+test('reuse initialization changes and source track replacement fail closed', () => {
   for (const mutate of [buffer => buffer.appendBuffer(preloadInit()), buffer => buffer.dispatch('error')]) {
     const {context, media, buffer} = shortsHarness();
     buffer.appendBuffer(new Uint8Array([1,2,3,4]));
@@ -1050,8 +984,6 @@ test('reuse initialization changes and source track replacement fail closed with
     context.enablePreloadReuse();
     mutate(buffer);
     assert.throws(() => context.health(), /预加载媒体已变化/);
-    assert.equal(context.canRetry('预加载媒体已变化，请刷新详情页后重试', 0), true);
-    assert.equal(context.scheduleRetry(true), false);
   }
   const {context, media, source, buffer} = shortsHarness();
   buffer.appendBuffer(new Uint8Array([1,2,3,4]));
@@ -1059,6 +991,187 @@ test('reuse initialization changes and source track replacement fail closed with
   context.enablePreloadReuse();
   source.sourceBuffers[0] = {};
   assert.throws(() => context.health(), /预加载媒体已变化/);
+});
+
+test('page errors display safe known reasons and hide unrecognized private details', async () => {
+  for (const [message, expected] of [
+    ['播放器尚未准备完成', '抓取失败：播放器尚未准备完成'],
+    ['fixture-token https://example.invalid/?secret=fixture', '抓取失败，请在软件中查看错误详情'],
+    ['已取消', '已取消'],
+  ]) {
+    const {context} = pageHarness();
+    context.prepareCapture(true, message);
+    await context.runPageCapture(true);
+    assert.equal(context.getUI().status.textContent, expected);
+  }
+});
+
+test('reload eligibility retains the old exact error and first-gap rules', () => {
+  const {context} = pageHarness();
+  for (const message of ['预加载媒体已变化，请刷新详情页后重试', '播放器尚未准备完成', '等待新的媒体分片超时']) {
+    assert.equal(context.retryAllowed(message, 10), true);
+  }
+  for (const message of ['目标区间加载超时', '播放器定位失败，请刷新详情页后重试', '播放器定位恢复超时，请刷新详情页后重试']) {
+    assert.equal(context.retryAllowed(message, 0), true);
+    assert.equal(context.retryAllowed(message, 10), false);
+  }
+  for (const message of ['连接宿主缓存失败', '写入宿主缓存失败', '不支持受 DRM 保护的视频', '已取消',
+    '页面已切换，已停止原视频抓取', '等待新的媒体分片超时 fixture-private-token']) {
+    assert.equal(context.retryAllowed(message, 0), false);
+  }
+});
+
+function reloadHarness() {
+  const harness = pageHarness();
+  harness.context.prepareCapture(false);
+  const record = harness.context.addBuffer();
+  harness.context.setLoadRange(async () => { throw new Error('等待新的媒体分片超时'); });
+  return {...harness, record};
+}
+
+test('operation reload drains and aborts the old cache before passing the SDK sentinel unchanged', async () => {
+  const {context, record, announcements} = reloadHarness();
+  const events = [];
+  const sentinel = {sdkReload: true};
+  let observedFailure;
+  context.recordFailure = error => { observedFailure = error; };
+  context.setLoadRange(async () => {
+    record.queue = Promise.resolve().then(() => { events.push('drained'); });
+    throw new Error('等待新的媒体分片超时');
+  });
+  context.pageApi.capture.abort = async () => { events.push('aborted'); };
+  await context.receive({...command(), reload: async () => {
+    assert.equal(context.isRunning(), true, 'retain the capture lock until the SDK takes over');
+    assert.ok(context.getOperation());
+    events.push('checkpoint');
+    throw sentinel;
+  }});
+  assert.deepEqual(events, ['drained', 'aborted', 'checkpoint']);
+  assert.equal(observedFailure, sentinel);
+  assert.equal(context.sessionStorage.getItem('__resDownloaderYoutubeCaptureRetry'), null);
+  assert.ok(!announcements.some(message => message.type === 'capture-complete'));
+});
+
+test('reload checkpoint waits for pending plugin progress reports', async () => {
+  const {context} = reloadHarness();
+  let releaseReport;
+  let reportStarted;
+  const entered = new Promise(resolve => { reportStarted = resolve; });
+  context.recordProgress = () => { reportStarted(); return new Promise(resolve => { releaseReport = resolve; }); };
+  let reloads = 0;
+  const pending = context.receive({...command(), reload: async () => { reloads++; throw {sdkReload: true}; }});
+  await entered;
+  assert.equal(reloads, 0);
+  releaseReport();
+  await pending;
+  assert.equal(reloads, 1);
+});
+
+for (const reason of ['resumed', 'cancel', 'navigation', 'abort-failure', 'cache-write', 'submitted']) {
+  test('operation cannot refresh after ' + reason, async () => {
+    const {context, record, reports} = reloadHarness();
+    let reloads = 0;
+    context.pageApi.capture.abort = async () => {
+      if (reason === 'cancel') context.cancel();
+      if (reason === 'navigation') context.location.href = 'https://www.youtube.com/watch?v=otherVid001';
+      if (reason === 'abort-failure') throw new Error('fixture-private-token');
+    };
+    context.setLoadRange(async () => {
+      if (reason === 'cache-write') record.failed = new Error('写入宿主缓存失败');
+      if (reason === 'submitted') context.markSubmitted();
+      throw new Error('等待新的媒体分片超时');
+    });
+    await context.receive({...command(), reloadCount: reason === 'resumed' ? 1 : 0,
+      reload: async () => { reloads++; throw new Error('unexpected reload'); }});
+    assert.equal(reloads, 0);
+    assert.notEqual(reports.at(-1).state, 'completed');
+    assert.equal(context.sessionStorage.getItem('__resDownloaderYoutubeCaptureRetry'), null);
+  });
+}
+
+test('cache finalization forbids reload even before result submission', async () => {
+  const {context, media, buffer} = shortsHarness();
+  buffer.appendBuffer(new Uint8Array([1, 2, 3, 4]));
+  media.buffered = timeRanges([[0, 60]]);
+  buffer.buffered = media.buffered;
+  context.prepareCapture(false);
+  context.restoreCompletion();
+  context.pageApi.capture.complete = async () => { buffer.appendBuffer(preloadInit()); };
+  let reloads = 0;
+  await context.receive({...command(), reload: async () => { reloads++; throw new Error('unexpected reload'); }});
+  assert.equal(reloads, 0);
+});
+
+test('missing or failed host reload never falls back to a local page capture', async () => {
+  for (const missing of [true, false]) {
+    const {context} = reloadHarness();
+    let failure;
+    context.recordFailure = error => { failure = error; };
+    await context.receive({...command(), reload: missing ? undefined : async () => { throw new Error('host rejected checkpoint'); }});
+    assert.match(failure.message, missing ? /宿主不支持刷新续接/ : /host rejected checkpoint/);
+    assert.equal(context.sessionStorage.getItem('__resDownloaderYoutubeCaptureRetry'), null);
+    assert.equal(context.isRunning(), false);
+  }
+});
+
+test('local reload continuation is consumed once and rejects expired, other-video and legacy command data', () => {
+  const {context} = pageHarness();
+  const key = '__resDownloaderYoutubeCaptureRetry';
+  assert.equal(context.scheduleRetry(false), true);
+  assert.equal(context.consumeRetry(), true);
+  assert.equal(context.consumeRetry(), false);
+  assert.equal(context.scheduleRetry(true), false);
+  for (const value of [
+    {local: true, videoId: 'sampleVid01', expiresAt: Date.now() - 1},
+    {local: true, videoId: 'otherVid001', expiresAt: Date.now() + 60000},
+    {local: true, videoId: 'sampleVid01', expiresAt: Date.now() + 60000, command: {resumeToken: 'legacy'}},
+  ]) {
+    context.sessionStorage.setItem(key, JSON.stringify(value));
+    assert.equal(context.consumeRetry(), false);
+    assert.equal(context.sessionStorage.getItem(key), null);
+  }
+});
+
+test('a local page-button failure reloads once and resumes without another click', async () => {
+  const {context} = reloadHarness();
+  const timers = [];
+  let reloads = 0;
+  const nativeTimeout = context.setTimeout;
+  context.setTimeout = (callback, delay) => delay === 150 ? (timers.push(callback), 0) : nativeTimeout(callback, delay);
+  context.location.reload = () => { reloads++; };
+  await context.runPageCapture();
+  assert.equal(timers.length, 1);
+  timers[0]();
+  assert.equal(reloads, 1);
+  assert.equal(context.consumeRetry(), true);
+  const used = reloadHarness();
+  await used.context.runPageCapture(true);
+  assert.equal(used.context.sessionStorage.getItem('__resDownloaderYoutubeCaptureRetry'), null,
+    'a failed automatic continuation cannot schedule another reload');
+  // A new document would get new capture state and run with its consumed flag.
+  const resumed = reloadHarness();
+  let continued = 0;
+  resumed.context.setCapture(async (videoID, used) => { continued++; assert.equal(used, true); });
+  resumed.context.setRetryPending(true);
+  try {
+    await resumed.context.initialize();
+    await resumed.context.initialize();
+    assert.equal(continued, 1);
+  } finally { resumed.context.stopAnnouncement(); }
+});
+
+test('SDK pending reload takes priority over stale local button continuation', async () => {
+  const {context} = pageHarness();
+  let localRuns = 0;
+  context.setCapture(async () => { localRuns++; });
+  context.pageApi.operations.hasPendingReload = () => true;
+  context.setRetryPending(true);
+  try {
+    await context.initialize();
+    context.pageApi.operations.hasPendingReload = () => false;
+    await context.initialize();
+    assert.equal(localRuns, 0);
+  } finally { context.stopAnnouncement(); }
 });
 
 for (const full of [false, true]) {

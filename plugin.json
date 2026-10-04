@@ -15,7 +15,7 @@
       "description": "Captures video and audio from YouTube watch pages and Shorts for merged downloads. Stay on the matching video during capture: do not close, manually reload, or swipe to another clip. You may leave once capture is complete and the download is queued."
     }
   },
-  "version": "1.1.0",
+  "version": "1.2.0",
   "apiVersion": 1,
   "runtime": "javascript",
   "entry": "main.js",
@@ -51,75 +51,135 @@
       "host": "www.youtube.com",
       "path": "/shorts/*",
       "readBody": true,
-      "contentTypes": ["text/html", "text/html;*"]
+      "contentTypes": [
+        "text/html",
+        "text/html;*"
+      ]
     },
     {
       "stage": "response",
       "host": "youtube.com",
       "path": "/shorts/*",
       "readBody": true,
-      "contentTypes": ["text/html", "text/html;*"]
+      "contentTypes": [
+        "text/html",
+        "text/html;*"
+      ]
     },
     {
       "stage": "response",
       "host": "m.youtube.com",
       "path": "/shorts/*",
       "readBody": true,
-      "contentTypes": ["text/html", "text/html;*"]
+      "contentTypes": [
+        "text/html",
+        "text/html;*"
+      ]
     },
     {
       "stage": "response",
       "host": "www.youtube.com",
       "path": "/watch*",
       "readBody": true,
-      "contentTypes": ["text/html", "text/html;*"]
+      "contentTypes": [
+        "text/html",
+        "text/html;*"
+      ]
     },
     {
       "stage": "response",
       "host": "youtube.com",
       "path": "/watch*",
       "readBody": true,
-      "contentTypes": ["text/html", "text/html;*"]
+      "contentTypes": [
+        "text/html",
+        "text/html;*"
+      ]
     },
     {
       "stage": "response",
       "host": "m.youtube.com",
       "path": "/watch*",
       "readBody": true,
-      "contentTypes": ["text/html", "text/html;*"]
+      "contentTypes": [
+        "text/html",
+        "text/html;*"
+      ]
     },
     {
       "stage": "response",
       "host": "www.youtube.com",
       "path": "/youtubei/v1/player*",
       "readBody": true,
-      "contentTypes": ["application/json", "application/json;*"]
+      "contentTypes": [
+        "application/json",
+        "application/json;*"
+      ]
     },
     {
       "stage": "response",
       "host": "youtube.com",
       "path": "/youtubei/v1/player*",
       "readBody": true,
-      "contentTypes": ["application/json", "application/json;*"]
+      "contentTypes": [
+        "application/json",
+        "application/json;*"
+      ]
     },
     {
       "stage": "response",
       "host": "m.youtube.com",
       "path": "/youtubei/v1/player*",
       "readBody": true,
-      "contentTypes": ["application/json", "application/json;*"]
+      "contentTypes": [
+        "application/json",
+        "application/json;*"
+      ]
     },
     {
       "stage": "response",
       "host": "youtubei.googleapis.com",
       "path": "/youtubei/v1/player*",
       "readBody": true,
-      "contentTypes": ["application/json", "application/json;*"]
+      "contentTypes": [
+        "application/json",
+        "application/json;*"
+      ]
     },
     {
       "stage": "response",
       "host": "*.googlevideo.com",
       "path": "/videoplayback*",
+      "readBody": false
+    },
+    {
+      "stage": "response",
+      "host": "*.ytimg.com",
+      "path": "/vi/*",
+      "readBody": false
+    },
+    {
+      "stage": "response",
+      "host": "*.ytimg.com",
+      "path": "/vi_webp/*",
+      "readBody": false
+    },
+    {
+      "stage": "response",
+      "host": "www.youtube.com",
+      "path": "/s/search/audio/*",
+      "readBody": false
+    },
+    {
+      "stage": "response",
+      "host": "youtube.com",
+      "path": "/s/search/audio/*",
+      "readBody": false
+    },
+    {
+      "stage": "response",
+      "host": "m.youtube.com",
+      "path": "/s/search/audio/*",
       "readBody": false
     }
   ],
@@ -128,12 +188,30 @@
       "id": "media-source-capture",
       "entry": "page/capture.js",
       "match": [
-        {"host": "www.youtube.com", "path": "/shorts/*"},
-        {"host": "youtube.com", "path": "/shorts/*"},
-        {"host": "m.youtube.com", "path": "/shorts/*"},
-        {"host": "www.youtube.com", "path": "/watch*"},
-        {"host": "youtube.com", "path": "/watch*"},
-        {"host": "m.youtube.com", "path": "/watch*"}
+        {
+          "host": "www.youtube.com",
+          "path": "/shorts/*"
+        },
+        {
+          "host": "youtube.com",
+          "path": "/shorts/*"
+        },
+        {
+          "host": "m.youtube.com",
+          "path": "/shorts/*"
+        },
+        {
+          "host": "www.youtube.com",
+          "path": "/watch*"
+        },
+        {
+          "host": "youtube.com",
+          "path": "/watch*"
+        },
+        {
+          "host": "m.youtube.com",
+          "path": "/watch*"
+        }
       ],
       "runAt": "document-start",
       "frames": "top",
@@ -142,13 +220,18 @@
   ],
   "actions": {
     "capture-download": {
-      "kind": "page-command",
-      "pageScript": "media-source-capture",
-      "trackProgress": true,
+      "kind": "operation",
       "locales": {
-        "zh": {"name": "抓取并下载", "description": "在对应 YouTube 普通详情页或 Shorts 页面补齐分片，完成后自动下载。抓取期间不要关闭、手动刷新或上下滑切换视频；完成并入队后即可离开。"},
-        "en": {"name": "Capture and download", "description": "Capture media on the matching YouTube watch or Shorts page, then enqueue the download. Do not close, manually reload, or swipe to another video until capture is complete and queued."}
-      }
+        "zh": {
+          "name": "抓取并下载",
+          "description": "在对应 YouTube 普通详情页或 Shorts 页面补齐分片，完成后自动下载。抓取期间不要关闭、手动刷新或上下滑切换视频；完成并入队后即可离开。"
+        },
+        "en": {
+          "name": "Capture and download",
+          "description": "Capture media on the matching YouTube watch or Shorts page, then enqueue the download. Do not close, manually reload, or swipe to another video until capture is complete and queued."
+        }
+      },
+      "operation": "capture-download"
     }
   },
   "resourceKinds": [
@@ -157,8 +240,12 @@
       "icon": "video",
       "color": "#ff0033",
       "locales": {
-        "zh": {"name": "YouTube 视频"},
-        "en": {"name": "YouTube Video"}
+        "zh": {
+          "name": "YouTube 视频"
+        },
+        "en": {
+          "name": "YouTube Video"
+        }
       }
     }
   ],
@@ -169,13 +256,22 @@
         "type": "boolean",
         "default": false,
         "x-locales": {
-          "zh": {"name": "注入下载按钮", "description": "在 YouTube 页面显示抓取按钮、进度和取消入口。默认关闭，页面不显示任何插件界面，请从软件操作并查看进度和错误。请在没有进行抓取时修改设置，保存后刷新页面。"},
-          "en": {"name": "Show download button", "description": "Show capture controls, progress, and cancellation on YouTube. Disabled by default: no plugin UI appears on the page; use the app for capture, progress, and errors. Change this setting only when no capture is running, then reload the page."}
+          "zh": {
+            "name": "注入下载按钮",
+            "description": "在 YouTube 页面显示抓取按钮、进度和取消入口。默认关闭，页面不显示任何插件界面，请从软件操作并查看进度和错误。请在没有进行抓取时修改设置，保存后刷新页面。"
+          },
+          "en": {
+            "name": "Show download button",
+            "description": "Show capture controls, progress, and cancellation on YouTube. Disabled by default: no plugin UI appears on the page; use the app for capture, progress, and errors. Change this setting only when no capture is running, then reload the page."
+          }
         }
       },
       "quality": {
         "type": "string",
-        "enum": ["best", "lowest"],
+        "enum": [
+          "best",
+          "lowest"
+        ],
         "default": "best",
         "x-locales": {
           "zh": {
@@ -188,10 +284,207 @@
           }
         },
         "x-enumLabels": {
-          "zh": {"best": "最高已捕获", "lowest": "最低已捕获"},
-          "en": {"best": "Best captured", "lowest": "Lowest captured"}
+          "zh": {
+            "best": "最高已捕获",
+            "lowest": "最低已捕获"
+          },
+          "en": {
+            "best": "Best captured",
+            "lowest": "Lowest captured"
+          }
         }
       }
+    }
+  },
+  "operations": {
+    "capture-download": {
+      "name": "Capture and download",
+      "locales": {
+        "zh": {
+          "name": "抓取并下载",
+          "description": "在对应 YouTube 普通详情页或 Shorts 页面补齐分片，完成后自动下载。抓取期间不要关闭、手动刷新或上下滑切换视频；完成并入队后即可离开。"
+        },
+        "en": {
+          "name": "Capture and download",
+          "description": "Capture media on the matching YouTube watch or Shorts page, then enqueue the download. Do not close, manually reload, or swipe to another video until capture is complete and queued."
+        }
+      },
+      "category": "resolve",
+      "pageScript": "media-source-capture",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "videoId": {
+            "type": "string",
+            "minLength": 11,
+            "maxLength": 11
+          }
+        },
+        "required": [
+          "videoId"
+        ]
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "capture-complete"
+            ]
+          },
+          "pageUrl": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "videoId": {
+            "type": "string",
+            "maxLength": 11
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "tracks": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 4,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "index": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 3
+                },
+                "role": {
+                  "type": "string",
+                  "enum": [
+                    "video",
+                    "audio"
+                  ]
+                },
+                "captureKey": {
+                  "type": "string",
+                  "maxLength": 256,
+                  "x-sensitive": true
+                },
+                "mime": {
+                  "type": "string",
+                  "maxLength": 256
+                },
+                "extension": {
+                  "type": "string",
+                  "maxLength": 16
+                },
+                "size": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              },
+              "required": [
+                "index",
+                "role",
+                "captureKey",
+                "mime",
+                "extension",
+                "size"
+              ]
+            }
+          },
+          "accepted": {
+            "type": "boolean"
+          }
+        },
+        "required": []
+      },
+      "effects": [
+        "read",
+        "page",
+        "publish",
+        "download"
+      ],
+      "timeoutSeconds": 1800,
+      "allowReload": true,
+      "cancellable": true,
+      "automation": false
+    },
+    "current-content": {
+      "name": "Current video",
+      "locales": {
+        "zh": {
+          "name": "当前视频"
+        },
+        "en": {
+          "name": "Current video"
+        }
+      },
+      "category": "current-content",
+      "pageScript": "media-source-capture",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {},
+        "required": []
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "maxLength": 11
+          },
+          "pluginId": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "kind": {
+            "type": "string",
+            "maxLength": 64
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 500
+          },
+          "pageUrl": {
+            "type": "string",
+            "maxLength": 2048
+          },
+          "duration": {
+            "type": "number",
+            "minimum": 0
+          },
+          "capabilities": {
+            "type": "array",
+            "maxItems": 4,
+            "items": {
+              "type": "string",
+              "enum": [
+                "resolve"
+              ]
+            }
+          }
+        },
+        "required": [
+          "id",
+          "pluginId",
+          "kind",
+          "title",
+          "pageUrl",
+          "duration",
+          "capabilities"
+        ]
+      },
+      "effects": [
+        "read"
+      ],
+      "cancellable": true,
+      "safeRetry": true,
+      "automation": true
     }
   }
 }

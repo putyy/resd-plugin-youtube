@@ -9,6 +9,7 @@ A YouTube video plugin for [res-downloader](https://github.com/putyy/res-downloa
 - Supports regular watch pages and Shorts.
 - Detects available video and audio tracks, captures them, and merges them for download.
 - Lets you select captured qualities and view capture and download progress in the application.
+- Keeps YouTube playback fragments, video thumbnails on `ytimg.com`, and YouTube search sounds out of the standalone resource list; other paths retain generic detection.
 
 ## Installation
 
@@ -16,7 +17,9 @@ Once published, the plugin can be installed from Plugin Management in `res-downl
 
 ## Usage
 
-If segments still need to be captured, select **Capture and download** from the resource menu. Check capture progress in the resource list, then download and merge progress on the download tasks page once queued.
+If segments still need to be captured, click **Capture and download** directly on the resource row. You can start while the player is loading; capture waits up to 10 seconds for it to become ready. Check capture progress in the resource list, then download and merge progress on the download tasks page once queued.
+
+Expand **Advanced operations** on the Plugin Management card to use **Current video**, which reads the title, URL and duration of the current page; it does not provide site-wide search. **Capture and download** is hidden from automation by default and can be enabled explicitly in the app.
 
 ## Settings
 
@@ -27,8 +30,9 @@ If segments still need to be captured, select **Capture and download** from the 
 
 - Requires a configured FFmpeg installation, version 6.0 or later.
 - Stay on the current video during capture. Do not close or manually refresh the page, seek, or switch Shorts until capture finishes and the download is queued. Seeing the next video in the list does not mean its capture is complete.
-- Do not capture the same video on multiple pages at once. The application has no capture cancel button; enable the page button in advance if you need to cancel.
-- Refresh the page after installing or reloading the plugin. If the capture action is missing or a URL expires, reopen or refresh the target page and play the video.
+- Do not capture the same video on multiple pages at once. Cancel app-started captures in operation history; cancellation does not undo downloads already created. Manual reloads or navigation interrupt capture and require a fresh submission.
+- If preloaded fragments change or player loading stalls, the plugin can automatically reload once and continue the original capture without another click. A second failure shows the reason instead of reloading again. Captures started from the app require a host version that supports reload continuation.
+- Refresh the page after installing or reloading the plugin, or restarting the app. If the capture action is missing or a URL expires, reopen or refresh the target page and play the video.
 - Only ordinary on-demand content that plays normally is supported. Live streams, DRM-protected content, paid or members-only content, server-side inserted ads, and inaccessible content are not supported.
 
 ## Development and Validation

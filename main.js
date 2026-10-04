@@ -562,18 +562,35 @@ function isWatchRequest(request) {
 function isGooglevideoRequest(request) {
   var host = hostname(request && request.host);
   var path = String(request && request.path || "");
-  return host.slice(-16) === ".googlevideo.com" && path.indexOf("/videoplayback") === 0;
+  return host.slice(-16) === ".googlevideo.com" && /^\/videoplayback(?:[?#]|$)/.test(path);
+}
+
+function isYouTubePageAsset(request) {
+  var host = hostname(request && request.host);
+  var path = String(request && request.path || "");
+  if (host.slice(-10) === ".ytimg.com") {
+    return /^\/(?:vi|vi_webp)\/[A-Za-z0-9_-]{11}\/[^/?#]+\.(?:jpe?g|png|webp)(?:[?#]|$)/i.test(path);
+  }
+  return (host === "youtube.com" || host === "www.youtube.com" || host === "m.youtube.com") &&
+    /^\/s\/search\/audio\/[^/?#]+\.mp3(?:[?#]|$)/.test(path);
 }
 
 function onObservation(observation, api) {
   var request = observation.request || {};
   var response = observation.response || {};
 
+  if ((response.statusCode === 200 || response.statusCode === 206) && isYouTubePageAsset(request)) {
+    return {decision: "continue", handled: true, resources: []};
+  }
+
   if (isGooglevideoRequest(request)) {
-    var isYouTubeMedia = queryValue(request.url, "source") === "youtube" || !!queryValue(request.url, "itag");
-    if (!isYouTubeMedia || (response.statusCode !== 200 && response.statusCode !== 206)) return {decision: "continue"};
+    var source = queryValue(request.url, "source");
+    if ((source && source !== "youtube") || (response.statusCode !== 200 && response.statusCode !== 206)) return {decision: "continue"};
+    if (!source && !/^[0-9]{1,6}$/.test(queryValue(request.url, "itag"))) return {decision: "continue"};
     var identity = formatIdentity(request.url);
     var refs = identity ? api.correlate.find(identity) : [];
+    var youtubeReferer = /^https:\/\/(?:www\.|m\.)?youtube\.com(?::443)?(?:[/?#]|$)/i.test(firstHeader(request.headers, "referer"));
+    if (!source && !refs.length && !youtubeReferer) return {decision: "continue"};
     var resources = [];
     for (var refIndex = 0; refIndex < refs.length; refIndex++) {
       var matched = mediaResource(request.url, request, refs[refIndex]);
@@ -586,11 +603,11 @@ function onObservation(observation, api) {
     if (!resources.length) {
       var diagnosticKey = queryValue(request.url, "sabr") === "1" ? "unmatched-sabr" : "unmatched-media";
       var diagnosticMessage = queryValue(request.url, "sabr") === "1"
-        ? "SABR media response was left to the generic detector because it is not an ordinary file response."
-        : "A media response could not be correlated; the generic detector remains enabled.";
+        ? "YouTube SABR response suppressed as a standalone resource; use page capture for complete media."
+        : "Uncorrelated YouTube media response suppressed as a standalone resource; waiting for video metadata or page capture.";
       logOnce(api, diagnosticKey, diagnosticMessage);
     }
-    return {decision: "continue", handled: resources.length > 0, resources: resources};
+    return {decision: "continue", handled: true, resources: resources};
   }
 
   if (response.statusCode !== 200 || !response.body || response.truncated) return {decision: "continue"};
@@ -686,6 +703,11 @@ function pagePlayerResource(message, context) {
 }
 
 function onPageMessage(message, context, api) {
+  if (message && message.type === "operation-result") {
+    if (message.operationId === "current-content") return {ok: true};
+    if (message.operationId !== "capture-download" || !message.data) return {ok: false};
+    message = message.data;
+  }
   if (message && message.type === "player-ready") {
     var announced = pagePlayerResource(message, context);
     if (!announced) return {ok: false, error: "invalid player resource"};

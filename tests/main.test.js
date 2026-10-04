@@ -10,6 +10,95 @@ function plugin() {
   return context;
 }
 
+function observedResponse(rawURL, statusCode = 200, headers = {}) {
+  const url = new URL(rawURL);
+  return {request: {url: rawURL, host: rawURL.split('/')[2], path: url.pathname, headers},
+    response: {statusCode}};
+}
+
+test('YouTube playback fragments are claimed without inventing uncorrelated or SABR tracks', () => {
+  const p = plugin();
+  const api = {log() {}, correlate: {find() { return []; }}};
+  const base = 'https://r1---sn-example.googlevideo.com:443/videoplayback';
+  for (const status of [200, 206]) {
+    for (const query of ['source=youtube&sabr=1', 'source=youtube&itag=137&range=0-1023',
+      'source=youtube&itag=140&rn=2', 'itag=137&range=1024-2047']) {
+      const result = p.onObservation(observedResponse(base + '?' + query, status,
+        {Range: ['bytes=0-1023'], Referer: ['https://www.youtube.com/']}), api);
+      assert.equal(result.handled, true, query);
+      assert.equal(result.resources.length, 0, 'fragments must not become fake complete tracks');
+    }
+  }
+});
+
+test('correlated media still emits its video resource with or without a source parameter', () => {
+  const p = plugin();
+  const api = {log() {}, correlate: {find() {
+    return [{groupKey: 'youtube:sampleVid01', role: 'video', trackId: 'video-137'}];
+  }}};
+  for (const source of ['', '&source=youtube']) {
+    const result = p.onObservation(observedResponse('https://r1---sn-example.googlevideo.com/videoplayback' +
+      '?id=fixture&itag=137&mime=video%2Fmp4&range=0-1023' + source, 206), api);
+    assert.equal(result.handled, true);
+    assert.equal(result.resources[0].groupKey, 'youtube:sampleVid01');
+    assert.equal(result.resources[0].tracks.length, 1);
+  }
+});
+
+test('unattributed and other-service GoogleVideo traffic retains generic detection', () => {
+  const p = plugin();
+  const api = {log() {}, correlate: {find() { return []; }}};
+  for (const url of [
+    'https://r1---sn-example.googlevideo.com/videoplayback?source=webdrive&itag=137',
+    'https://r1---sn-example.googlevideo.com/videoplayback?itag=137',
+    'https://r1---sn-example.googlevideo.com/videoplayback?itag=invalid',
+    'https://r1---sn-example.googlevideo.com/videoplayback?sabr=1',
+    'https://r1---sn-example.googlevideo.com/other?source=youtube',
+    'https://r1---sn-example.googlevideo.com/videoplayback-other?source=youtube',
+    'https://googlevideo.com.evil.example/videoplayback?source=youtube',
+  ]) assert.notEqual(p.onObservation(observedResponse(url), api).handled, true, url);
+  const otherService = observedResponse('https://r1---sn-example.googlevideo.com/videoplayback?source=webdrive&itag=137',
+    200, {Referer: ['https://www.youtube.com/']});
+  assert.notEqual(p.onObservation(otherService, api).handled, true);
+  assert.notEqual(p.onObservation(observedResponse('https://r1---sn-example.googlevideo.com/videoplayback?source=youtube', 403), api).handled, true);
+});
+
+test('only video thumbnails and YouTube search sounds are hidden as page assets', () => {
+  const p = plugin();
+  const api = {log() {}, correlate: {find() { return []; }}};
+  for (const url of [
+    'https://i.ytimg.com/vi/sampleVid01/hqdefault.jpg?fixture=1',
+    'https://i1.ytimg.com:443/vi/sampleVid01/hqdefault.jpg',
+    'https://i.ytimg.com/vi_webp/sampleVid01/maxresdefault.webp',
+    ...['open', 'failure', 'no_input', 'success'].map(name => 'https://www.youtube.com:443/s/search/audio/' + name + '.mp3'),
+  ]) {
+    const result = p.onObservation(observedResponse(url), api);
+    assert.equal(result.handled, true, url);
+    assert.equal(result.resources.length, 0);
+  }
+  for (const url of [
+    'https://i.ytimg.com/other/sampleVid01/hqdefault.jpg',
+    'https://i.ytimg.com/vi/invalid/hqdefault.jpg',
+    'https://i.ytimg.com/vi/sampleVid01/video.mp4',
+    'https://i.ytimg.com.evil.example/vi/sampleVid01/hqdefault.jpg',
+    'https://other.example/vi/sampleVid01/hqdefault.jpg',
+    'https://www.youtube.com/music/success.mp3',
+    'https://other.example/s/search/audio/success.mp3',
+  ]) assert.notEqual(p.onObservation(observedResponse(url), api).handled, true, url);
+});
+
+test('asset observation rules use existing domains and do not read response bodies', () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, '../plugin.json'), 'utf8'));
+  for (const [host, path] of [['*.ytimg.com', '/vi/*'], ['*.ytimg.com', '/vi_webp/*'],
+    ...['youtube.com', 'www.youtube.com', 'm.youtube.com'].map(host => [host, '/s/search/audio/*'])]) {
+    const rule = manifest.match.find(rule => rule.host === host && rule.path === path);
+    assert.ok(rule, host + path);
+    assert.equal(rule.stage, 'response');
+    assert.equal(rule.readBody, false);
+    assert.ok(manifest.permissions.domains.includes(host));
+  }
+});
+
 test('SABR-only resources offer desktop capture without a ready download track', () => {
   const p = plugin();
   const resource = p.playerResource({

@@ -20,7 +20,9 @@ var captureSource = null;
 var captureVideo = null;
 var capturePage = null;
 var captureSubmitted = false;
+var captureFinalizing = false;
 var pageGeneration = 0;
+var pageNavigating = false;
 var captureActive = false;
 var captureRunning = false;
 var cancelRequested = false;
@@ -29,12 +31,10 @@ var captureRunID = 0;
 var ui = null;
 var maxBuffers = 4;
 var uploadSliceSize = 16 * 1024 * 1024;
+var activeOperation = null;
+var operationStarting = false;
 var retryStorageKey = "__resDownloaderYoutubeCaptureRetry";
-// Bootstrap continuation only; retry allowance is local to each runCapture call.
 var automaticRetryPending = false;
-var retryCommand = null;
-var activeCommand = null;
-var commandStarting = false;
 var injectDownloadButton = false;
 var lastStatus = {message: "正在准备抓取", progress: 0};
 var lastConsoleStatus = "";
@@ -527,6 +527,7 @@ function schedulePlayerAnnouncement() {
   async function attempt(number) {
     if (generation !== announcementGeneration) return;
     var message = playerAnnouncement();
+    void updateOperationState().catch(function () {});
     if (message && message.videoId === announcedVideoID) return;
     if (message && !announcementSending) {
       announcementSending = true;
@@ -547,30 +548,25 @@ function schedulePlayerAnnouncement() {
 }
 
 function consumeAutomaticRetry() {
-  retryCommand = null;
   try {
     var raw = sessionStorage.getItem(retryStorageKey);
     sessionStorage.removeItem(retryStorageKey);
     if (!raw) return false;
     var value = JSON.parse(raw);
-    if (!value || value.videoId !== currentVideoID() || Number(value.expiresAt) <= Date.now()) return false;
-    if (value.command && typeof value.command.requestId === "string" && typeof value.command.resumeToken === "string") retryCommand = value.command;
-    return true;
-  } catch (error) {
-    return false;
-  }
+    // Local page-button continuation never accepts operation tickets or legacy
+    // page-command credentials. The SDK exclusively owns operation continuation.
+    return !!value && !value.command && value.local === true && value.videoId === currentVideoID() && Number(value.expiresAt) > Date.now();
+  } catch (error) { return false; }
 }
 
 function scheduleAutomaticRetry(retryUsed) {
-  if (retryUsed) return false;
+  if (retryUsed || activeOperation) return false;
   var videoID = currentVideoID();
   if (!videoID) return false;
   try {
-    sessionStorage.setItem(retryStorageKey, JSON.stringify({videoId: videoID, expiresAt: Date.now() + 60000, command: activeCommand}));
+    sessionStorage.setItem(retryStorageKey, JSON.stringify({local: true, videoId: videoID, expiresAt: Date.now() + 60000}));
     return true;
-  } catch (error) {
-    return false;
-  }
+  } catch (error) { return false; }
 }
 
 function canRetryCapture(message, target) {
@@ -601,8 +597,10 @@ function withTimeout(value, milliseconds, message) {
 }
 
 function resetForPageNavigation() {
+  pageNavigating = true;
   stopPlayerAnnouncement();
   announcedVideoID = "";
+  void pageApi.operations.setState({ready: false, login: "unknown", context: currentVideoID()}).catch(function () {});
   // Once submitted, completed cache belongs to the download queue, not page navigation.
   var staleRecords = captureRunning && captureOwnsCache && !captureSubmitted ? currentCaptureRecords().slice() : [];
   captureActive = false;
@@ -861,10 +859,11 @@ function safeCaptureFailure(error) {
     "清理播放器缓冲失败，请刷新详情页后重试", "清理播放器缓冲超时，请刷新详情页后重试",
     "无法关联当前短视频的媒体轨道，请刷新详情页后重试", "不支持受 DRM 保护的视频",
     "没有捕获到视频轨道", "无法识别视频 ID", "页面已切换，请打开对应视频后重试",
-    "视频区间没有完整覆盖", "资源上报失败", "确认页面命令超时", "创建下载任务超时", "校验抓取页面超时",
+    "视频区间没有完整覆盖", "资源上报失败", "确认业务操作超时", "创建下载任务超时", "校验抓取页面超时",
     "插件与页面脚本版本不一致，请重新安装插件并刷新详情页",
     "连接宿主缓存超时", "连接宿主缓存失败", "重置宿主缓存超时", "重置宿主缓存失败",
-    "写入宿主缓存超时", "写入宿主缓存失败", "完成宿主缓存超时", "完成宿主缓存失败"];
+    "写入宿主缓存超时", "写入宿主缓存失败", "完成宿主缓存超时", "完成宿主缓存失败", "清理宿主缓存超时", "清理宿主缓存失败",
+    "宿主不支持刷新续接，请更新软件后重试"];
   var message = error && error.safeCaptureMessage || error && error.message;
   var validationKnown = Object.keys(captureValidationMessages).some(function (key) { return captureValidationMessages[key] === message; });
   return known.indexOf(message) >= 0 || validationKnown ? "抓取失败：" + message : "抓取失败，请在软件中查看错误详情";
@@ -873,23 +872,21 @@ function safeCaptureFailure(error) {
 function updateStatus(text, progress, consoleMessage) {
   lastStatus = {message: String(text).slice(0, 250), progress: typeof progress === "number" ? Math.max(0, Math.min(100, progress)) : lastStatus.progress};
   logStatus(consoleMessage || lastStatus.message, progress);
-  if (activeCommand && Date.now() - lastReportAt >= 1500) void reportCommand("running");
+  if (activeOperation && Date.now() - lastReportAt >= 1500) void reportOperation("running");
   if (!ui) return;
   ui.status.textContent = text;
   if (typeof progress === "number") ui.progress.style.width = Math.max(0, Math.min(100, progress)) + "%";
 }
 
-function reportCommand(state) {
-  if (!activeCommand || !pageApi.commands) return Promise.resolve();
-  var command = activeCommand;
-  var report = {state: state, message: lastStatus.message, progress: lastStatus.progress};
+function reportOperation(state) {
+  if (!activeOperation || state !== "running") return Promise.resolve();
+  var operation = activeOperation;
   lastReportAt = Date.now();
   reportQueue = reportQueue.catch(function () {}).then(function () {
-    return withTimeout(pageApi.commands.report(command.requestId, report), 10000, "报告抓取进度超时");
+    return withTimeout(operation.report(lastStatus.progress), 10000, "报告抓取进度超时");
   });
-  // A lost command lease must stop capture instead of silently creating an untracked download.
   return reportQueue.catch(function () {
-    if (activeCommand === command && state === "running") cancelRequested = true;
+    if (activeOperation === operation) cancelRequested = true;
   });
 }
 
@@ -971,11 +968,13 @@ function logCaptureDiagnostics(video, target) {
   try {
     console.warn("[res-downloader][YouTube] 播放器诊断 " + JSON.stringify({
       target: number(target), time: number(video.currentTime), duration: number(video.duration),
+      captureMode: captureReusesPreload ? "preload" : "fresh",
+      mediaSourceState: captureSource && ["open", "ended", "closed"].indexOf(captureSource.readyState) >= 0 ? captureSource.readyState : "unknown",
       paused: !!video.paused, seeking: !!video.seeking, readyState: number(video.readyState),
       mediaError: video.error ? number(video.error.code) : null, buffered: ranges(video),
       tracks: currentCaptureRecords().slice(0, maxBuffers).map(function (record) {
         return {role: record.role === "audio" ? "audio" : record.role === "video" ? "video" : "unknown",
-          received: number(record.receivedSegments), segments: number(record.mediaSegments), bytes: number(record.bytes),
+          received: number(record.receivedSegments), segments: number(record.mediaSegments), bytes: number(record.bytes), initializations: number(record.initializations),
           updating: !!record.buffer.updating, buffered: ranges(record.buffer)};
       })
     }));
@@ -1006,6 +1005,9 @@ async function completeCapture(videoID, title, generation) {
     resetPending(record);
     return withTimeout(pageApi.capture.abort(record.key), 5000, "清理宿主缓存超时").catch(function () {});
   }));
+  // Completed cache leaves the page's abortable write set; never restart the
+  // capture after crossing this boundary, even before resource submission.
+  captureFinalizing = true;
   await Promise.all(activeRecords.map(function (record) {
     return captureStoreCall(function () { return pageApi.capture.complete(record.key); },
       10000, "完成宿主缓存超时", "完成宿主缓存失败");
@@ -1013,18 +1015,18 @@ async function completeCapture(videoID, title, generation) {
   if (cancelRequested || generation !== pageGeneration || currentVideoID() !== videoID) throw new Error("已取消");
   checkCaptureHealth();
   logStatus("正在创建下载任务", 100);
-  if (activeCommand) {
+  if (activeOperation) {
     await reportQueue.catch(function () {});
-    await withTimeout(pageApi.commands.report(activeCommand.requestId, {state: "running", progress: 100, message: "正在创建下载任务"}), 10000, "确认页面命令超时");
+    await withTimeout(activeOperation.report(100), 10000, "确认业务操作超时");
   }
   if (cancelRequested || generation !== pageGeneration || currentVideoID() !== videoID) throw new Error("已取消");
   checkCaptureHealth();
   captureSubmitted = true;
-  var result = await withTimeout(pageApi.send({
+  var payload = {
     type: "capture-complete",
     pageUrl: capturePage ? capturePage.pageUrl : location.href,
     videoId: videoID,
-    title: title,
+    title: String(title).slice(0, 500),
     tracks: activeRecords.map(function (record) {
       return {
         index: record.index,
@@ -1035,7 +1037,9 @@ async function completeCapture(videoID, title, generation) {
         size: record.bytes
       };
     })
-  }), 10000, "创建下载任务超时");
+  };
+  if (activeOperation) return payload;
+  var result = await withTimeout(pageApi.send(payload), 10000, "创建下载任务超时");
   if (!result || !result.ok) {
     captureSubmitted = false;
     throw captureBridgeError(result);
@@ -1052,11 +1056,11 @@ async function runCapture(expectedVideoID, resumedAfterReload) {
   // video. Only the explicit bootstrap continuation has already used its retry.
   var retryUsed = resumedAfterReload === true;
   automaticRetryPending = false;
-  retryCommand = null;
   captureRunning = true;
   captureReusesPreload = false;
   captureOwnsCache = false;
   captureSubmitted = false;
+  captureFinalizing = false;
   // No cache belongs to this run until preflight succeeds and prepareRecord starts.
   // A failed preflight must not abort a preceding run's submitted download cache.
   captureRecords = [];
@@ -1072,11 +1076,13 @@ async function runCapture(expectedVideoID, resumedAfterReload) {
   var loadingInterval = false;
   var runGeneration = pageGeneration;
   var retryScheduled = false;
-  var commandState = "failed";
-  if (activeCommand) reportTimer = setInterval(function () { void reportCommand("running"); }, 15000);
+  var runVideoID = expectedVideoID || currentVideoID();
+  var operationPayload = null;
+  var operationFailure = null;
+  if (activeOperation) reportTimer = setInterval(function () { void reportOperation("running"); }, 15000);
   try {
     updateStatus("开始抓取，正在等待播放器…", 0);
-    video = await waitForPlayer(expectedVideoID || currentVideoID());
+    video = await waitForPlayer(runVideoID);
     captureVideoID = currentVideoID();
     if (!captureVideoID) throw new Error("无法识别视频 ID");
     if (expectedVideoID && captureVideoID !== expectedVideoID) throw new Error("页面已切换，请打开对应视频后重试");
@@ -1151,59 +1157,75 @@ async function runCapture(expectedVideoID, resumedAfterReload) {
     if (firstGap(coverage, video.duration) !== null) throw new Error("视频区间没有完整覆盖");
     if (cancelRequested || runGeneration !== pageGeneration) throw new Error("已取消");
     updateStatus("正在写入缓存…", 100);
-    await completeCapture(captureVideoID, captureTitle, runGeneration);
+    operationPayload = await completeCapture(captureVideoID, captureTitle, runGeneration);
     completedSuccessfully = true;
-    commandState = "completed";
-    updateStatus("抓取完成，已加入下载任务", 100);
+    updateStatus(activeOperation ? "抓取完成，正在提交结果" : "抓取完成，已加入下载任务", 100);
   } catch (error) {
     captureActive = false;
     if (video && !loadingInterval) logCaptureDiagnostics(video, target);
     var message = error && error.message || "未知错误";
-    if (!cancelRequested && runGeneration === pageGeneration && captureTargetMatches() &&
-        canRetryCapture(message, target) && scheduleAutomaticRetry(retryUsed)) {
-      retryScheduled = true;
-      updateStatus("正在重新连接播放器…", 0);
-      await reportCommand("running");
-      var retryVideoID = currentVideoID();
-      var retryOwner = activeCommand;
-      setTimeout(function () {
-        if (runGeneration === pageGeneration && currentVideoID() === retryVideoID) location.reload();
-        else {
-          try { sessionStorage.removeItem(retryStorageKey); } catch (error) {}
-          updateStatus("页面已切换，已停止原视频抓取");
-          void reportCommand("cancelled").then(function () {
-            if (activeCommand === retryOwner) activeCommand = null;
-          });
-        }
-      }, 150);
-    } else {
+    operationFailure = error;
+    retryScheduled = !retryUsed && !cancelRequested && !captureSubmitted && !captureFinalizing &&
+      !(activeOperation && activeOperation.signal.aborted) && runGeneration === pageGeneration &&
+      currentVideoID() === runVideoID && captureTargetMatches() && canRetryCapture(message, target);
+    if (retryScheduled) updateStatus("正在重新连接播放器…", 0);
+    else {
       var cancelled = message === "已取消" || message === "页面已切换，已停止原视频抓取";
-      commandState = cancelled ? "cancelled" : "failed";
-      updateStatus(cancelled ? message : "抓取失败：" + message, undefined,
-        cancelled ? message : safeCaptureFailure(error));
+      updateStatus(cancelled ? message : safeCaptureFailure(error));
     }
   } finally {
     captureActive = false;
-    await Promise.all(currentCaptureRecords().map(function (record) {
-      return Promise.resolve(record.queue).catch(function () {});
-    }));
-    if (captureOwnsCache && !completedSuccessfully && !captureSubmitted) {
-      await Promise.all(currentCaptureRecords().filter(function (record) {
-        return !!record.started && !!record.key;
-      }).map(function (record) {
-        return withTimeout(pageApi.capture.abort(record.key), 5000, "清理宿主缓存超时").catch(function () {});
-      }));
-    }
-    captureRunning = false;
-    cancelRequested = false;
     if (reportTimer) clearInterval(reportTimer);
     reportTimer = null;
-    if (!retryScheduled) {
-      await reportCommand(commandState);
-      activeCommand = null;
+    var stoppedRecords = currentCaptureRecords().slice();
+    var cleanupFailure = null;
+    await Promise.all(stoppedRecords.map(function (record) {
+      return Promise.all([Promise.resolve(record.started).catch(function (error) { cleanupFailure = error; }),
+        Promise.resolve(record.queue).catch(function (error) { cleanupFailure = error; })]);
+    }));
+    stoppedRecords.forEach(function (record) {
+      if (record.failed && record.failed.message !== "预加载媒体已变化，请刷新详情页后重试") cleanupFailure = record.failed;
+    });
+    if (captureOwnsCache && !completedSuccessfully && !captureSubmitted) {
+      await Promise.all(stoppedRecords.filter(function (record) {
+        return !!record.started && !!record.key;
+      }).map(function (record) {
+        return withTimeout(pageApi.capture.abort(record.key), 5000, "清理宿主缓存超时").catch(function (error) {
+          cleanupFailure = new Error(error && error.message === "清理宿主缓存超时" ? "清理宿主缓存超时" : "清理宿主缓存失败");
+        });
+      }));
     }
-    if (ui) ui.button.textContent = "抓取视频";
-    if (video && original && runGeneration === pageGeneration && captureTargetMatches()) {
+    if (retryScheduled && activeOperation) {
+      // Finish plugin-owned progress before the SDK seals the old page's lease.
+      // A late report must not turn an accepted checkpoint into cancellation.
+      await reportQueue.catch(function () { cancelRequested = true; });
+    }
+    if (retryScheduled) {
+      if (cleanupFailure) operationFailure = cleanupFailure;
+      else if (cancelRequested || activeOperation && activeOperation.signal.aborted) operationFailure = new Error("已取消");
+      else if (runGeneration !== pageGeneration || currentVideoID() !== runVideoID || !captureTargetMatches()) operationFailure = new Error("页面已切换，已停止原视频抓取");
+      else if (captureFinalizing || captureSubmitted) operationFailure = new Error("资源上报失败");
+      else operationFailure = null;
+      if (operationFailure) {
+        retryScheduled = false;
+        var failureMessage = operationFailure.message;
+        updateStatus(failureMessage === "已取消" || failureMessage === "页面已切换，已停止原视频抓取" ? failureMessage : safeCaptureFailure(operationFailure));
+      }
+    }
+    captureRunning = retryScheduled;
+    if (!retryScheduled) cancelRequested = false;
+    if (reportTimer) clearInterval(reportTimer);
+    reportTimer = null;
+    if (ui) {
+      ui.button.textContent = retryScheduled ? "正在刷新…" : "抓取视频";
+      if (completedSuccessfully) {
+        // The page's capture work is done. Subsequent result submission and
+        // download progress belong to the host, so leave these controls idle.
+        ui.status.textContent = "自动加载完整音视频分片";
+        ui.progress.style.width = "0%";
+      }
+    }
+    if (!retryScheduled && video && original && runGeneration === pageGeneration && captureTargetMatches()) {
       try {
         video.muted = original.muted;
         video.playbackRate = original.rate;
@@ -1220,7 +1242,37 @@ async function runCapture(expectedVideoID, resumedAfterReload) {
     captureVideo = null;
     capturePage = null;
     captureSubmitted = false;
+    captureFinalizing = false;
   }
+  if (retryScheduled) {
+    if (activeOperation) {
+      if (typeof activeOperation.reload !== "function") {
+        captureRunning = false;
+        var unsupported = new Error("宿主不支持刷新续接，请更新软件后重试");
+        updateStatus(safeCaptureFailure(unsupported));
+        throw unsupported;
+      }
+      // SDK success throws its private reload sentinel. Do not catch it, return
+      // an empty result, or fall back to a page-local capture on failure.
+      await activeOperation.reload();
+    } else if (scheduleAutomaticRetry(retryUsed)) {
+      setTimeout(function () {
+        if (!cancelRequested && runGeneration === pageGeneration && currentVideoID() === runVideoID) location.reload();
+        else {
+          try { sessionStorage.removeItem(retryStorageKey); } catch (error) {}
+          captureRunning = false;
+          updateStatus("页面已切换，已停止原视频抓取");
+        }
+      }, 150);
+      return;
+    } else {
+      captureRunning = false;
+      if (ui) ui.button.textContent = "抓取视频";
+      updateStatus("无法安排刷新，请手动刷新页面后重试");
+    }
+  }
+  if (activeOperation && operationFailure) throw operationFailure;
+  return operationPayload;
 }
 
 function installButton() {
@@ -1270,29 +1322,52 @@ function installButton() {
   root.appendChild(bar);
   document.documentElement.appendChild(root);
   ui = {root: root, button: button, status: status, progress: progress};
-  button.addEventListener("click", function () { if (captureRunning || !commandStarting) void runCapture(); });
+  button.addEventListener("click", function () { if (captureRunning || !operationStarting) void runCapture(); });
 }
 
-async function receiveCommand(message) {
-  if (!message || message.protocol !== 1 || message.type !== "resource-action" || message.actionId !== "capture-download" ||
-      typeof message.requestId !== "string" || !/^[a-f0-9]{32}$/.test(message.requestId)) return;
-  if (!pageApi.commands) return;
-  var videoID = message.data && message.data.videoId;
+async function receiveOperation(context) {
+  var videoID = context.input && context.input.videoId;
   if (typeof videoID !== "string" || !/^[A-Za-z0-9_-]{11}$/.test(videoID) || videoID !== currentVideoID() ||
-      !message.resource || message.resource.groupKey !== "youtube:" + videoID || captureRunning || commandStarting || activeCommand) {
-    await pageApi.commands.report(message.requestId, {state: "rejected", message: "请打开对应视频并等待当前抓取结束"});
-    return;
+      captureRunning || operationStarting || activeOperation || context.signal.aborted) {
+    throw new Error("请打开对应视频并等待当前抓取结束");
   }
-  commandStarting = true;
+  operationStarting = true;
+  activeOperation = context;
+  var cancel = function () { cancelRequested = true; };
+  context.signal.addEventListener("abort", cancel, {once: true});
   try {
-    var claim = await withTimeout(pageApi.commands.claim(message.requestId), 10000, "领取页面命令超时");
-    if (!claim.accepted) return;
-    activeCommand = {requestId: message.requestId, resumeToken: claim.resumeToken, videoId: videoID};
-    await runCapture(videoID);
+    var data = await runCapture(videoID, context.reloadCount > 0);
+    if (context.signal.aborted || !data) throw new Error("已取消");
+    return {data: data, count: 1};
   } finally {
-    commandStarting = false;
+    context.signal.removeEventListener("abort", cancel);
+    captureRunning = false;
+    if (ui) ui.button.textContent = "抓取视频";
+    activeOperation = null;
+    operationStarting = false;
   }
 }
+
+function updateOperationState() {
+  // Accept capture while metadata loads; waitForPlayer still validates the player,
+  // associated tracks and DRM before capture touches playback or cached media.
+  return pageApi.operations.setState({ready: !pageNavigating && !!currentPage(), login: "unknown", context: currentVideoID()});
+}
+
+function finishPageNavigation() {
+  pageNavigating = false;
+  schedulePlayerAnnouncement();
+}
+
+pageApi.operations.handle("capture-download", receiveOperation);
+pageApi.operations.handle("current-content", async function (context) {
+  if (context.signal.aborted) throw new Error("已取消");
+  var player = playerAnnouncement();
+  if (!player) throw new Error("播放器尚未准备完成");
+  return {data: {id: player.videoId, pluginId: pageApi.pluginId, kind: "media.video", title: player.title,
+    pageUrl: player.pageUrl, duration: player.lengthSeconds, capabilities: ["resolve"]}, count: 1};
+});
+void updateOperationState().catch(function () {});
 
 async function initializeControls() {
   schedulePlayerAnnouncement();
@@ -1301,42 +1376,26 @@ async function initializeControls() {
     injectDownloadButton = !!(settings.ok && settings.data && settings.data.injectDownloadButton === true);
   } catch (error) { /* Fail closed: no page UI if settings cannot be read. */ }
   if (injectDownloadButton) installButton();
+  void updateOperationState().catch(function () {});
   if (automaticRetryPending) {
-    // Consume before any asynchronous claim. Old continuation state must not
-    // survive completion, failed claims, SPA navigation, or another startup call.
-    var resumeCommand = retryCommand;
     automaticRetryPending = false;
-    retryCommand = null;
-    if (captureRunning || commandStarting) return;
-    commandStarting = true;
-    try {
-      if (resumeCommand) {
-        if (!pageApi.commands) throw new Error("宿主不支持页面命令进度，请升级宿主");
-        var claim = await pageApi.commands.claim(resumeCommand.requestId, resumeCommand.resumeToken);
-        if (!claim.accepted) return;
-        activeCommand = {requestId: resumeCommand.requestId, resumeToken: claim.resumeToken, videoId: resumeCommand.videoId};
-      }
-      await runCapture(resumeCommand ? resumeCommand.videoId : currentVideoID(), true);
-    } catch (error) {
-      installButton();
-      updateStatus("自动重试失败，请从软件重新执行抓取并下载");
-    } finally { commandStarting = false; }
+    if (captureRunning || operationStarting || pageApi.operations.hasPendingReload && pageApi.operations.hasPendingReload()) return;
+    operationStarting = true;
+    try { await runCapture(currentVideoID(), true); }
+    finally { operationStarting = false; }
   }
 }
 
-pageApi.onMessage(function (message) {
-  receiveCommand(message).catch(function () { /* Disconnected or already-finished command; host exposes its status. */ });
-});
-
 document.addEventListener("yt-navigate-start", resetForPageNavigation, true);
-document.addEventListener("yt-navigate-finish", schedulePlayerAnnouncement, true);
+document.addEventListener("yt-navigate-finish", finishPageNavigation, true);
 document.addEventListener("yt-page-data-updated", schedulePlayerAnnouncement, true);
 document.addEventListener("loadedmetadata", schedulePlayerAnnouncement, true);
+document.addEventListener("durationchange", schedulePlayerAnnouncement, true);
 window.addEventListener("pagehide", stopPlayerAnnouncement);
 window.addEventListener("pageshow", function (event) {
   if (event.persisted) {
     resetForPageNavigation();
-    schedulePlayerAnnouncement();
+    finishPageNavigation();
   }
 });
 
