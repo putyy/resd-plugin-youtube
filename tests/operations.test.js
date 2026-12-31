@@ -431,7 +431,7 @@ test('cache write failure takes precedence over a no-segment timeout', async () 
   context.pageApi.capture.write = async () => { throw new Error('fixture-secret write denied'); };
   const driver = loadingDriver(async state => {
     if (state.waits !== 2) return;
-    const record = {key: 'fixture-cache', pendingBytes: 1, pending: [new Uint8Array([1])]};
+    const record = {key: 'fixture-cache', headerBytes: 1, pendingBytes: 1, pending: [new Uint8Array([1])]};
     try { await context.flush(record); } catch (error) { state.record.failed = error; }
   });
   context.prepareLoading(driver);
@@ -861,6 +861,204 @@ function shortsHarness() {
 
 const preloadInit = () => new Uint8Array([0,0,0,8,102,116,121,112,0,0,0,8,109,111,111,118]);
 const timeRanges = pairs => ({length: pairs.length, start: i => pairs[i][0], end: i => pairs[i][1]});
+const uint32 = n => Buffer.from([n >>> 24, n >>> 16, n >>> 8, n]);
+const box = (name, ...parts) => Buffer.concat([uint32(8 + parts.reduce((n, p) => n + p.length, 0)), Buffer.from(name), ...parts]);
+function mp4Part(sequence, payload = [1,2,3,4]) {
+  const header = box('mfhd', uint32(0), uint32(sequence));
+  const clock = box('tfdt', uint32(0), uint32((sequence - 1) * 90000));
+  return Buffer.concat([box('moof', header, box('traf', clock)), box('mdat', Buffer.from(payload))]);
+}
+const webmInit = Buffer.from([0x1a,0x45,0xdf,0xa3,0x80]);
+const cluster = time => Buffer.from([0x1f,0x43,0xb6,0x75,0x40,0x06,0xe7,0x84,...uint32(time)]);
+
+// The watch player resent a 700-byte AV1 initialization after a cache write.
+// Model the boundary with synthetic boxes, without retaining any video bytes.
+const watchInit = (marker = 0) => Buffer.concat([box('ftyp', Buffer.from('dash')), box('moov', Buffer.alloc(680, marker))]);
+
+test('repeated MP4 headers after a write preserve the cache, trailing media and sequence checks', async () => {
+  const {context, media, reports, announcements} = pageHarness();
+  const source = new context.window.MediaSource();
+  media.currentSrc = context.URL.createObjectURL(source);
+  const buffer = source.addSourceBuffer('video/mp4; codecs="av01.0.05M.08"');
+  buffer.appendBuffer(watchInit());
+  const writes = [];
+  let starts = 0;
+  let reloads = 0;
+  context.pageApi.capture.start = async () => { starts++; };
+  context.pageApi.capture.write = async (_, bytes) => { writes.push(Buffer.from(bytes)); };
+  context.prepareCapture(false);
+  context.restoreCompletion();
+  context.setLoadRange(async () => {
+    const [record] = context.recordsFor(media, false);
+    buffer.appendBuffer(mp4Part(1));
+    await context.drainCapture();
+    await context.flush(record, false);
+    buffer.appendBuffer(watchInit());
+    buffer.appendBuffer(Buffer.concat([watchInit(), mp4Part(1), mp4Part(2)]));
+    return [[0, 60]];
+  });
+  await context.receive({...command(), reload: async () => { reloads++; throw new Error('unexpected reload'); }});
+  assert.equal(reloads, 0);
+  assert.equal(starts, 1);
+  assert.equal(reports.at(-1).state, 'completed');
+  const expected = Buffer.concat([watchInit(), mp4Part(1), mp4Part(2)]);
+  assert.deepEqual(Buffer.concat(writes), expected);
+  assert.equal(announcements.at(-1).tracks[0].size, expected.length);
+});
+
+test('identical headers can repeat while reusing preloaded MP4 and WebM tracks', async () => {
+  const {context, media, buffer, source, reports} = shortsHarness();
+  const audio = source.addSourceBuffer('audio/webm');
+  buffer.appendBuffer(mp4Part(1));
+  audio.appendBuffer(webmInit);
+  audio.appendBuffer(cluster(0));
+  media.buffered = buffer.buffered = audio.buffered = timeRanges([[0, 10]]);
+  const writes = [];
+  context.pageApi.capture.write = async (_, bytes) => { writes.push(Buffer.from(bytes)); };
+  context.prepareCapture(false);
+  context.restoreCompletion();
+  context.setLoadRange(async (_, target) => {
+    assert.equal(target, 10);
+    buffer.appendBuffer(preloadInit());
+    buffer.appendBuffer(mp4Part(2));
+    audio.appendBuffer(Buffer.concat([webmInit, cluster(10000)]));
+    return [[0, 60]];
+  });
+  await context.receive(command());
+  assert.equal(reports.at(-1).state, 'completed');
+  assert.deepEqual(writes, [Buffer.concat([preloadInit(), mp4Part(1), mp4Part(2)]), Buffer.concat([webmInit, cluster(0), cluster(10000)])]);
+});
+
+test('changed headers of the same size and gaps after identical headers still fail closed', async () => {
+  for (const changed of [true, false]) {
+    const {context, media, aborted, reports} = pageHarness();
+    const source = new context.window.MediaSource();
+    media.currentSrc = context.URL.createObjectURL(source);
+    const buffer = source.addSourceBuffer('video/mp4');
+    buffer.appendBuffer(watchInit());
+    context.prepareCapture(false);
+    context.restoreCompletion();
+    context.setLoadRange(async () => {
+      buffer.appendBuffer(mp4Part(1));
+      buffer.appendBuffer(changed ? watchInit(1) : watchInit());
+      buffer.appendBuffer(mp4Part(changed ? 2 : 3));
+      return [[0, 60]];
+    });
+    await context.receive({...command(), reloadCount: 1});
+    assert.equal(reports.at(-1).state, 'failed');
+    assert.equal(aborted.length, 1);
+  }
+});
+
+test('mid-video or disjoint preload on either track forces a clean capture from zero', async () => {
+  for (const tail of [true, false]) {
+    const {context, media, reports} = pageHarness();
+    const source = new context.window.MediaSource();
+    media.currentSrc = context.URL.createObjectURL(source);
+    const buffer = source.addSourceBuffer('video/mp4');
+    buffer.appendBuffer(preloadInit());
+    const audio = source.addSourceBuffer('audio/webm');
+    audio.appendBuffer(webmInit);
+    audio.appendBuffer(cluster(340001));
+    buffer.appendBuffer(mp4Part(61));
+    media.buffered = buffer.buffered = audio.buffered = timeRanges([[0, 60]]);
+    if (tail) buffer.buffered = timeRanges([[346.3, 369.5]]);
+    else audio.buffered = timeRanges([[0, 15], [340, 370]]);
+    context.prepareCapture(false);
+    context.restoreCompletion();
+    let clears = 0;
+    context.setClearBuffers(async () => { clears++; buffer.appendBuffer(mp4Part(62)); });
+    context.setLoadRange(async (_, target) => {
+      assert.equal(target, 0);
+      buffer.appendBuffer(mp4Part(1));
+      audio.appendBuffer(cluster(0));
+      return [[0, 60]];
+    });
+    const writes = [];
+    context.pageApi.capture.write = async (_, bytes) => { writes.push(Buffer.from(bytes)); };
+    await context.receive(command());
+    assert.equal(clears, 1);
+    assert.equal(reports.at(-1).state, 'completed');
+    assert.deepEqual(writes, [Buffer.concat([preloadInit(), mp4Part(1)]), Buffer.concat([webmInit, cluster(0)])]);
+  }
+});
+
+test('orders complete MP4 and WebM fragments and deduplicates differently split retries', async () => {
+  const {context, media, buffer, source, reports, announcements} = shortsHarness();
+  const audio = source.addSourceBuffer('audio/webm');
+  audio.appendBuffer(webmInit);
+  const repeated = Buffer.alloc(32768, 7);
+  const first = mp4Part(1, Buffer.concat([repeated, repeated]));
+  const second = mp4Part(2);
+  buffer.appendBuffer(Buffer.concat([second, first.subarray(0, -65536)]));
+  buffer.appendBuffer(repeated);
+  buffer.appendBuffer(repeated);
+  buffer.appendBuffer(first);
+  audio.appendBuffer(cluster(10001).subarray(0, 5));
+  audio.appendBuffer(Buffer.concat([cluster(10001).subarray(5), cluster(0), cluster(10001)]));
+  media.buffered = buffer.buffered = audio.buffered = timeRanges([[0, 60]]);
+  const writes = [];
+  context.pageApi.capture.write = async (_, bytes) => { writes.push(Buffer.from(bytes)); };
+  context.prepareCapture(false);
+  context.restoreCompletion();
+  await context.receive(command());
+  assert.equal(reports.at(-1).state, 'completed');
+  assert.deepEqual(writes, [Buffer.concat([preloadInit(), first, second]), Buffer.concat([webmInit, cluster(0), cluster(10001)])]);
+  assert.deepEqual(Array.from(announcements.at(-1).tracks, track => track.size), writes.map(bytes => bytes.length));
+});
+
+test('a split mdat survives an upload boundary and a later repeat is skipped', async () => {
+  const {context, media, buffer} = shortsHarness();
+  const [record] = context.pinCapture(media);
+  const writes = [];
+  context.pageApi.capture.write = async (_, bytes) => { writes.push(Buffer.from(bytes)); };
+  const part = mp4Part(1);
+  buffer.appendBuffer(part.subarray(0, -2));
+  await context.drainCapture();
+  await context.flush(record, false);
+  buffer.appendBuffer(Buffer.concat([part.subarray(-2), part, mp4Part(2)]));
+  await context.drainCapture();
+  await context.flush(record, true);
+  assert.deepEqual(Buffer.concat(writes), Buffer.concat([preloadInit(), part, mp4Part(2)]));
+});
+
+test('truncated fragments and sequence gaps cannot finalize the cache or submit a download', async () => {
+  for (const bytes of [mp4Part(1).subarray(0, -1), Buffer.concat([mp4Part(1), mp4Part(3)]), mp4Part(61)]) {
+    const {context, buffer, reports, aborted, announcements} = shortsHarness();
+    let completed = 0;
+    context.pageApi.capture.complete = async () => { completed++; };
+    context.prepareCapture(false);
+    context.restoreCompletion();
+    context.setLoadRange(async () => { buffer.appendBuffer(bytes); return [[0, 60]]; });
+    await context.receive({...command(), reloadCount: 1});
+    assert.equal(reports.at(-1).state, 'failed');
+    assert.equal(completed, 0);
+    assert.equal(aborted.length, 1);
+    assert.ok(!announcements.some(message => message.type === 'capture-complete'));
+  }
+});
+
+test('an invalid preload requests one reload and the resumed capture ignores preload history', async () => {
+  const {context, media, buffer, reports, aborted} = shortsHarness();
+  buffer.appendBuffer(mp4Part(61));
+  media.buffered = buffer.buffered = timeRanges([[0, 60]]);
+  context.prepareCapture(false);
+  context.restoreCompletion();
+  let reloads = 0;
+  await context.receive({...command(), reload: async () => { reloads++; throw {sdkReload: true}; }});
+  assert.equal(reloads, 1);
+  assert.equal(aborted.length, 1);
+  buffer.buffered = timeRanges([]);
+  buffer.appendBuffer(preloadInit());
+  buffer.appendBuffer(mp4Part(61));
+  buffer.buffered = media.buffered;
+  let clears = 0;
+  context.setClearBuffers(async () => { clears++; });
+  context.setLoadRange(async () => { buffer.appendBuffer(mp4Part(1)); return [[0, 60]]; });
+  await context.receive({...command(), reloadCount: 1});
+  assert.equal(clears, 1);
+  assert.equal(reports.at(-1).state, 'completed');
+});
 
 test('preload defaults allow 128 MiB per page and 64 MiB per track without increasing upload batches', () => {
   const {context} = pageHarness();
@@ -879,6 +1077,7 @@ test('preloaded neighbour bytes survive SPA navigation without borrowing the fir
   nextBuffer.appendBuffer(preloadInit());
   const mediaBytes = new Uint8Array([9,8,7,6]);
   nextBuffer.appendBuffer(mediaBytes);
+  nextBuffer.buffered = timeRanges([[0, 10]]);
   mediaBytes.fill(0); // Native caller memory must not remain aliased.
   const nextURL = context.URL.createObjectURL(next);
   context.location.href = 'https://www.youtube.com/shorts/otherVid001';
@@ -977,7 +1176,7 @@ test('preload eviction enforces total, track, count and chunk bounds and require
 });
 
 test('reuse initialization changes and source track replacement fail closed', () => {
-  for (const mutate of [buffer => buffer.appendBuffer(preloadInit()), buffer => buffer.dispatch('error')]) {
+  for (const mutate of [buffer => buffer.appendBuffer(watchInit(1)), buffer => buffer.dispatch('error')]) {
     const {context, media, buffer} = shortsHarness();
     buffer.appendBuffer(new Uint8Array([1,2,3,4]));
     context.pinCapture(media);
@@ -1091,7 +1290,7 @@ for (const reason of ['resumed', 'cancel', 'navigation', 'abort-failure', 'cache
 
 test('cache finalization forbids reload even before result submission', async () => {
   const {context, media, buffer} = shortsHarness();
-  buffer.appendBuffer(new Uint8Array([1, 2, 3, 4]));
+  buffer.appendBuffer(mp4Part(1));
   media.buffered = timeRanges([[0, 60]]);
   buffer.buffered = media.buffered;
   context.prepareCapture(false);
@@ -1179,8 +1378,8 @@ for (const full of [false, true]) {
     const {context, media, buffer, source, logs, reports} = shortsHarness();
     const audio = source.addSourceBuffer('audio/mp4');
     audio.appendBuffer(preloadInit());
-    buffer.appendBuffer(new Uint8Array([1,2,3,4]));
-    audio.appendBuffer(new Uint8Array([5,6,7,8]));
+    buffer.appendBuffer(mp4Part(1));
+    audio.appendBuffer(mp4Part(1, [5,6,7,8]));
     media.buffered = timeRanges([[0, full ? 60 : 10]]);
     buffer.buffered = media.buffered;
     audio.buffered = media.buffered;
@@ -1229,13 +1428,13 @@ test('missing preloaded media falls back to clearing and full gap loading', asyn
 
 test('live appends during host initialization follow saved preload media in the write queue', async () => {
   const {context, media, buffer, reports} = shortsHarness();
-  buffer.appendBuffer(new Uint8Array([1,2,3,4]));
+  buffer.appendBuffer(mp4Part(1));
   media.buffered = timeRanges([[0, 60]]);
   buffer.buffered = media.buffered;
   const writes = [];
   context.pageApi.capture.start = async () => {
     await Promise.resolve();
-    buffer.appendBuffer(new Uint8Array([5,6,7,8]));
+    buffer.appendBuffer(mp4Part(2, [5,6,7,8]));
   };
   context.pageApi.capture.write = async (key, bytes) => { writes.push(Array.from(bytes)); };
   context.prepareCapture(false);
@@ -1243,7 +1442,7 @@ test('live appends during host initialization follow saved preload media in the 
   context.setClearBuffers(async () => { assert.fail('unexpected clearing'); });
   await context.receive(command());
   assert.equal(reports.at(-1).state, 'completed');
-  assert.deepEqual(writes[0].slice(-8), [1,2,3,4,5,6,7,8]);
+  assert.deepEqual(writes[0], [...preloadInit(), ...mp4Part(1), ...mp4Part(2, [5,6,7,8])]);
 });
 
 test('navigation while settling preloads cannot abort a previous submitted cache', async () => {

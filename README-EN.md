@@ -31,7 +31,7 @@ Expand **Advanced operations** on the Plugin Management card to use **Current vi
 - Requires a configured FFmpeg installation, version 6.0 or later.
 - Stay on the current video during capture. Do not close or manually refresh the page, seek, or switch Shorts until capture finishes and the download is queued. Seeing the next video in the list does not mean its capture is complete.
 - Do not capture the same video on multiple pages at once. Cancel app-started captures in operation history; cancellation does not undo downloads already created. Manual reloads or navigation interrupt capture and require a fresh submission.
-- If preloaded fragments change or player loading stalls, the plugin can automatically reload once and continue the original capture without another click. A second failure shows the reason instead of reloading again. Captures started from the app require a host version that supports reload continuation.
+- Starting capture partway through a video may return playback to the beginning to reload the tracks. If fragments are missing or out of order, or playback stalls, the plugin can automatically reload and retry once. If capture still fails, refresh the page and click **Capture and download** again from the beginning. Captures started from the app require a host version that supports reload continuation.
 - Refresh the page after installing or reloading the plugin, or restarting the app. If the capture action is missing or a URL expires, reopen or refresh the target page and play the video.
 - Only ordinary on-demand content that plays normally is supported. Live streams, DRM-protected content, paid or members-only content, server-side inserted ads, and inaccessible content are not supported.
 

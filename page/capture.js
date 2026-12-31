@@ -24,6 +24,7 @@ var captureFinalizing = false;
 var pageGeneration = 0;
 var pageNavigating = false;
 var captureActive = false;
+var clearingBuffers = false;
 var captureRunning = false;
 var cancelRequested = false;
 var captureVideoID = "";
@@ -31,6 +32,7 @@ var captureRunID = 0;
 var ui = null;
 var maxBuffers = 4;
 var uploadSliceSize = 16 * 1024 * 1024;
+var fragmentError = "媒体分片不完整或顺序异常，请从视频开头重新抓取";
 var activeOperation = null;
 var operationStarting = false;
 var retryStorageKey = "__resDownloaderYoutubeCaptureRetry";
@@ -56,22 +58,34 @@ function readUint32(bytes, offset) {
   return ((bytes[offset] * 0x1000000) + (bytes[offset + 1] << 16) + (bytes[offset + 2] << 8) + bytes[offset + 3]) >>> 0;
 }
 
-function looksLikeInitialization(bytes) {
-  if (!bytes || bytes.length < 4) return false;
-  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) return true;
+function initializationLength(bytes) {
+  if (!bytes || bytes.length < 4) return 0;
+  if (readUint32(bytes, 0) === 0x1a45dfa3) {
+    // WebM media begins at the first Cluster, possibly in this same append.
+    for (var pos = 4; pos + 4 <= bytes.length; pos++) {
+      if (readUint32(bytes, pos) === 0x1f43b675) return pos;
+    }
+    return bytes.length;
+  }
   var cursor = 0;
   var sawFtyp = false;
-  var sawMoov = false;
   while (cursor + 8 <= bytes.length) {
     var size = readUint32(bytes, cursor);
-    var type = String.fromCharCode(bytes[cursor + 4], bytes[cursor + 5], bytes[cursor + 6], bytes[cursor + 7]);
-    if (type === "ftyp") sawFtyp = true;
-    if (type === "moov") sawMoov = true;
-    if (sawFtyp && sawMoov) return true;
-    if (size < 8 || cursor + size > bytes.length) break;
+    if (size < 8 || size > bytes.length - cursor) return 0;
+    var type = readUint32(bytes, cursor + 4);
     cursor += size;
+    if (type === 0x66747970) sawFtyp = true; // ftyp
+    if (type === 0x6d6f6f76) return sawFtyp ? cursor : 0; // moov
   }
-  return false;
+  return 0;
+}
+
+function sameInitialization(previous, bytes, length) {
+  if (!previous || initializationLength(previous) !== length) return false;
+  for (var index = 0; index < length; index++) {
+    if (previous[index] !== bytes[index]) return false;
+  }
+  return true;
 }
 
 function roleFromMime(mime) {
@@ -185,10 +199,14 @@ function reusablePreloads(video) {
   for (var index = 0; index < selected.length; index++) {
     var record = selected[index];
     var history = preloadsByBuffer.get(record.buffer);
+    // A later range would be written before the gap that loadAround fills.
+    // Check each track, since video.buffered only shows their intersection.
     if (record.source !== source || record.buffer.updating || !record.role || roles[record.role] || !preloadParserCompatible(record.buffer) ||
         !history || !history.valid || history.source !== source || !history.init ||
         history.init !== record.init || !history.chunks.length ||
         history.videoId && history.videoId !== captureVideoID) return null;
+    var ranges = record.buffer.buffered;
+    if (ranges.length !== 1 || ranges.start(0) > 0.1 || ranges.end(0) <= 0) return null;
     snapshots.push({record: record, chunks: history.chunks.slice()});
     roles[record.role] = true;
   }
@@ -219,7 +237,6 @@ function registerBuffer(buffer, mime, source) {
     key: "",
     started: null,
     queue: Promise.resolve(),
-    seen: new Set(),
     pending: [],
     pendingBytes: 0,
     bytes: 0,
@@ -299,11 +316,19 @@ NativeSourceBuffer.prototype.appendBuffer = function (value) {
   var record = registerBuffer(this, "");
   var capturing = captureActive && currentCaptureRecords().indexOf(record) >= 0;
   var bytes = !capturing && value && value.byteLength > maxPreloadTrackBytes ? null : bytesFrom(value);
-  var initialization = bytes && looksLikeInitialization(bytes);
+  var headerLength = initializationLength(bytes);
+  var initialization = headerLength > 0;
   // Only accepted append calls belong to capture/preload history. If the native
   // call throws, preserve its behaviour and do not record the rejected bytes.
   var result = nativeAppendBuffer.call(this, value);
-  if (initialization) record.init = bytes;
+  // The player can resend a header after media has already been written.
+  // Compare before replacing record.init, and keep any trailing media in order.
+  if (initialization && capturing && sameInitialization(record.init, bytes, headerLength)) {
+    bytes = bytes.subarray(headerLength);
+    initialization = false;
+  } else if (initialization) {
+    record.init = bytes;
+  }
   if (captureActive && capturePage && !captureTargetMatches()) {
     captureActive = false;
     cancelRequested = true;
@@ -312,7 +337,7 @@ NativeSourceBuffer.prototype.appendBuffer = function (value) {
   try { rememberPreload(record, bytes, initialization); }
   catch (error) { discardPreload(preloadsByBuffer.get(this)); }
   if (captureReusesPreload && captureRunning && initialization && currentCaptureRecords().indexOf(record) >= 0) invalidatePreload(this);
-  if (bytes && captureActive && currentCaptureRecords().indexOf(record) >= 0) {
+  if (bytes && captureActive && (!clearingBuffers || initialization) && currentCaptureRecords().indexOf(record) >= 0) {
     queueSegment(record, bytes, initialization);
   }
   return result;
@@ -337,19 +362,6 @@ if (typeof NativeSourceBuffer.prototype.abort === "function") {
   };
 }
 
-async function digest(bytes) {
-  if (window.crypto && window.crypto.subtle) {
-    var value = await window.crypto.subtle.digest("SHA-256", bytes);
-    return Array.from(new Uint8Array(value)).map(function (item) { return item.toString(16).padStart(2, "0"); }).join("");
-  }
-  var hash = 2166136261;
-  for (var index = 0; index < bytes.length; index += Math.max(1, Math.floor(bytes.length / 4096))) {
-    hash ^= bytes[index];
-    hash = Math.imul(hash, 16777619);
-  }
-  return bytes.length + ":" + (hash >>> 0).toString(16);
-}
-
 function captureKey(record) {
   return "youtube:" + captureVideoID + ":mse:" + record.index + ":" + pageApi.pageSessionId + ":" + captureRunID;
 }
@@ -364,6 +376,125 @@ function appendPending(record, bytes) {
   record.pendingBytes += bytes.length;
 }
 
+// SourceBuffer appends may split a fragment at any byte, or contain several
+// fragments. Only deduplicate whole moof/mdat pairs or sized WebM clusters.
+function resetTrack(record, initial) {
+  resetPending(record);
+  record.seen = new Map();
+  record.lastFragment = null;
+  record.headerBytes = 0;
+  record.bytes = 0;
+  record.mediaSegments = 0;
+  if (!initial) return;
+  record.webm = readUint32(initial, 0) === 0x1a45dfa3;
+  var end = initializationLength(initial);
+  if (!end) throw new Error(fragmentError);
+  record.headerBytes = end;
+  record.bytes = initial.length;
+  if (end < initial.length) record.mediaSegments++;
+  appendPending(record, initial);
+}
+
+function mp4Child(bytes, start, end, name) {
+  while (start + 8 <= end) {
+    var size = readUint32(bytes, start);
+    if (size < 8 || size > end - start) break;
+    if (readUint32(bytes, start + 4) === name) return bytes.subarray(start, start + size);
+    start += size;
+  }
+  throw new Error(fragmentError);
+}
+
+function mp4Fragment(bytes, start) {
+  var moof = null;
+  for (var pos = start; pos + 8 <= bytes.length; pos += size) {
+    var size = readUint32(bytes, pos);
+    var type = readUint32(bytes, pos + 4);
+    if (size < 8) throw new Error(fragmentError);
+    if (size > bytes.length - pos) return null;
+    if (type === 0x6d6f6f66 && !moof) { // moof
+      moof = bytes.subarray(pos, pos + size);
+    } else if (type === 0x6d646174 && moof) { // mdat
+      var mfhd = mp4Child(moof, 8, moof.length, 0x6d666864);
+      var traf = mp4Child(moof, 8, moof.length, 0x74726166);
+      var tfdt = mp4Child(traf, 8, traf.length, 0x74666474);
+      if (mfhd.length < 16 || tfdt.length < 16 || tfdt[8] > 1 || (tfdt[8] && tfdt.length < 20)) throw new Error(fragmentError);
+      var time = readUint32(tfdt, 12);
+      if (tfdt[8]) time = time * 0x100000000 + readUint32(tfdt, 16);
+      if (!Number.isSafeInteger(time)) throw new Error(fragmentError);
+      return {time: time, sequence: readUint32(mfhd, 12), end: pos + size};
+    } else if (type !== 0x73747970 && type !== 0x73696478 && type !== 0x656d7367 && type !== 0x70726674) {
+      throw new Error(fragmentError); // optional styp, sidx, emsg, prft
+    }
+  }
+  return null;
+}
+
+function webmFragment(bytes, start) {
+  if (start + 5 > bytes.length) return null;
+  if (readUint32(bytes, start) !== 0x1f43b675) throw new Error(fragmentError);
+  var pos = start + 4;
+  var width = Math.clz32(bytes[pos]) - 23;
+  if (width > 8) throw new Error(fragmentError);
+  if (pos + width > bytes.length) return null;
+  var size = bytes[pos++] & (255 >> width);
+  for (var i = 1; i < width; i++) size = size * 256 + bytes[pos++];
+  if (!Number.isSafeInteger(size) || size === Math.pow(2, 7 * width) - 1) throw new Error(fragmentError);
+  var end = pos + size;
+  if (end > bytes.length) return null;
+  // YouTube places the timestamp (E7) first, in milliseconds.
+  if (pos + 2 > end || bytes[pos++] !== 0xe7) throw new Error(fragmentError);
+  var length = bytes[pos++] - 128;
+  if (length < 1 || length > 8 || pos + length > end) throw new Error(fragmentError);
+  var time = 0;
+  while (length--) time = time * 256 + bytes[pos++];
+  if (!Number.isSafeInteger(time)) throw new Error(fragmentError);
+  return {time: time, end: end};
+}
+
+function orderedBatch(record, bytes, final) {
+  var start = record.headerBytes;
+  var fragments = [];
+  while (start < bytes.length) {
+    var fragment = record.webm ? webmFragment(bytes, start) : mp4Fragment(bytes, start);
+    if (!fragment) break;
+    fragment.start = start;
+    fragments.push(fragment);
+    start = fragment.end;
+  }
+  if (start < bytes.length) {
+    if (final || bytes.length - start >= 2 * uploadSliceSize) throw new Error(fragmentError);
+    appendPending(record, bytes.slice(start));
+  }
+  var ordered = new Uint8Array(start);
+  var cursor = record.headerBytes;
+  ordered.set(bytes.subarray(0, cursor));
+  record.headerBytes = 0;
+  fragments.sort(function (a, b) { return a.time - b.time; });
+  fragments.forEach(function (part) {
+    var length = part.end - part.start;
+    var previous = record.lastFragment;
+    var known = record.seen.get(part.time);
+    if (known) {
+      if (known.end - known.start !== length || known.sequence !== part.sequence) throw new Error(fragmentError);
+      record.bytes -= length;
+      return;
+    }
+    // Already uploaded batches cannot be reordered. Reject holes or a late
+    // unseen fragment before the host can mark either track complete.
+    if (previous) {
+      if (part.time <= previous.time || (!record.webm && part.sequence !== previous.sequence + 1)) throw new Error(fragmentError);
+    } else if (record.webm ? part.time > 100 : part.sequence > 1) {
+      throw new Error(fragmentError);
+    }
+    record.lastFragment = part;
+    record.seen.set(part.time, part);
+    ordered.set(bytes.subarray(part.start, part.end), cursor);
+    cursor += length;
+  });
+  return ordered.subarray(0, cursor);
+}
+
 async function captureStoreCall(callback, milliseconds, timeoutMessage, failureMessage) {
   try {
     return await withTimeout(callback(), milliseconds, timeoutMessage);
@@ -376,7 +507,7 @@ async function captureStoreCall(callback, milliseconds, timeoutMessage, failureM
   }
 }
 
-async function flushRecord(record) {
+async function flushRecord(record, final) {
   if (!record.pendingBytes) return;
   var combined = new Uint8Array(record.pendingBytes);
   var cursor = 0;
@@ -385,6 +516,7 @@ async function flushRecord(record) {
     cursor += bytes.length;
   });
   resetPending(record);
+  combined = orderedBatch(record, combined, final);
   for (var offset = 0; offset < combined.length; offset += uploadSliceSize) {
     await captureStoreCall(
       function () { return pageApi.capture.write(record.key, combined.subarray(offset, Math.min(combined.length, offset + uploadSliceSize))); },
@@ -397,23 +529,15 @@ async function flushRecord(record) {
 function prepareRecord(record) {
   if (record.started) return record.started;
   record.key = captureKey(record);
-  record.seen = new Set();
-  resetPending(record);
-  record.bytes = 0;
-  record.mediaSegments = 0;
   record.receivedSegments = 0;
   record.initializations = 0;
   record.failed = null;
   record.queue = Promise.resolve();
   var initial = record.init;
   record.started = captureStoreCall(function () { return pageApi.capture.start(record.key); },
-    10000, "连接宿主缓存超时", "连接宿主缓存失败").then(async function () {
-    if (!initial) return;
-    var key = await digest(initial);
-    record.seen.add(key);
-    appendPending(record, initial);
-    record.bytes += initial.length;
-    record.initializations = 1;
+    10000, "连接宿主缓存超时", "连接宿主缓存失败").then(function () {
+    resetTrack(record, initial);
+    if (initial) record.initializations = 1;
   }).catch(function (error) {
     record.failed = error;
     throw error;
@@ -432,21 +556,20 @@ function queueSegment(record, bytes, initialization) {
     if (record.failed || record.generation !== pageGeneration) return;
     await record.started;
     if (initialization) {
+      if (record.mediaSegments) {
+        logStatus("抓取失败：新收到的初始化段与已写入的媒体不匹配，请固定播放画质后重试");
+        throw new Error(fragmentError);
+      }
       await captureStoreCall(function () { return pageApi.capture.start(record.key); },
         10000, "重置宿主缓存超时", "重置宿主缓存失败");
-      record.seen = new Set();
-      resetPending(record);
-      record.bytes = 0;
-      record.mediaSegments = 0;
+      resetTrack(record, bytes);
       record.initializations++;
+      return;
     }
-    var key = await digest(bytes);
-    if (record.seen.has(key)) return;
-    record.seen.add(key);
     appendPending(record, bytes);
     record.bytes += bytes.length;
-    if (!initialization) record.mediaSegments++;
-    if (record.pendingBytes >= uploadSliceSize) await flushRecord(record);
+    record.mediaSegments++;
+    if (record.pendingBytes >= uploadSliceSize) await flushRecord(record, false);
   }).catch(function (error) {
     record.failed = error;
   });
@@ -570,7 +693,7 @@ function scheduleAutomaticRetry(retryUsed) {
 }
 
 function canRetryCapture(message, target) {
-  if (message === "预加载媒体已变化，请刷新详情页后重试") return true;
+  if (message === fragmentError || message === "预加载媒体已变化，请刷新详情页后重试") return true;
   if (message === "播放器尚未准备完成" || message === "等待新的媒体分片超时") return true;
   // Tail-only coverage can report substantial progress while the first gap is
   // still zero. Recovery eligibility must not depend on that percentage.
@@ -853,7 +976,7 @@ async function validateCaptureTarget(page) {
 function safeCaptureFailure(error) {
   // Exact allowlist only: raw browser/bridge errors may contain private URLs or tokens.
   var known = ["播放器尚未准备完成", "等待新的媒体分片超时", "目标区间加载超时",
-    "预加载媒体已变化，请刷新详情页后重试",
+    fragmentError, "预加载媒体已变化，请刷新详情页后重试",
     "播放器无法开始播放，请先手动播放视频后重试", "播放器定位失败，请刷新详情页后重试",
     "播放器定位恢复超时，请刷新详情页后重试",
     "清理播放器缓冲失败，请刷新详情页后重试", "清理播放器缓冲超时，请刷新详情页后重试",
@@ -988,6 +1111,7 @@ async function completeCapture(videoID, title, generation) {
   activeRecords.forEach(function (record) {
     if (record.failed) throw record.failed;
   });
+  var expectsAudio = activeRecords.some(function (record) { return record.role === "audio"; });
   activeRecords = activeRecords.filter(function (record) { return record.bytes > 0 && record.mediaSegments > 0 && record.role; });
 
   var largestByRole = {};
@@ -999,8 +1123,14 @@ async function completeCapture(videoID, title, generation) {
     return !!record.started && selectedRecords.indexOf(record) < 0;
   });
   activeRecords = selectedRecords;
+  if (expectsAudio && !largestByRole.audio) throw new Error(fragmentError);
   if (!activeRecords.some(function (record) { return record.role === "video"; })) throw new Error("没有捕获到视频轨道");
-  await Promise.all(activeRecords.map(flushRecord));
+  for (var index = 0; index < activeRecords.length; index++) {
+    var track = activeRecords[index];
+    if (!track.initializations) throw new Error(fragmentError);
+    await flushRecord(track, true);
+    if (!track.lastFragment) throw new Error(fragmentError);
+  }
   await Promise.all(discardedRecords.map(function (record) {
     resetPending(record);
     return withTimeout(pageApi.capture.abort(record.key), 5000, "清理宿主缓存超时").catch(function () {});
@@ -1115,8 +1245,9 @@ async function runCapture(expectedVideoID, resumedAfterReload) {
       await waitForBufferIdle(captureRecords[preloadIndex].buffer);
     }
     checkCaptureHealth();
-    var preloaded = reusablePreloads(video);
+    var preloaded = retryUsed ? null : reusablePreloads(video);
     captureReusesPreload = !!preloaded;
+    clearingBuffers = !preloaded;
     captureOwnsCache = true;
     captureActive = true;
     updateStatus(preloaded ? "正在复用预加载分片…" : "正在连接宿主缓存…", 0);
@@ -1141,7 +1272,9 @@ async function runCapture(expectedVideoID, resumedAfterReload) {
       coverage = rememberBuffered(video, []);
     } else {
       updateStatus("正在清理播放器缓冲…", 0);
+      if (video.currentTime > 0.75) await seekForCapture(video, 0);
       await clearBufferedMedia(video.duration);
+      clearingBuffers = false;
     }
     if (cancelRequested || runGeneration !== pageGeneration) throw new Error("已取消");
     var loops = 0;
@@ -1175,6 +1308,7 @@ async function runCapture(expectedVideoID, resumedAfterReload) {
     }
   } finally {
     captureActive = false;
+    clearingBuffers = false;
     if (reportTimer) clearInterval(reportTimer);
     reportTimer = null;
     var stoppedRecords = currentCaptureRecords().slice();
@@ -1184,7 +1318,10 @@ async function runCapture(expectedVideoID, resumedAfterReload) {
         Promise.resolve(record.queue).catch(function (error) { cleanupFailure = error; })]);
     }));
     stoppedRecords.forEach(function (record) {
-      if (record.failed && record.failed.message !== "预加载媒体已变化，请刷新详情页后重试") cleanupFailure = record.failed;
+      if (record.failed && record.failed.message !== fragmentError &&
+          record.failed.message !== "预加载媒体已变化，请刷新详情页后重试") cleanupFailure = record.failed;
+      resetPending(record);
+      record.seen = null;
     });
     if (captureOwnsCache && !completedSuccessfully && !captureSubmitted) {
       await Promise.all(stoppedRecords.filter(function (record) {
