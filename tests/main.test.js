@@ -16,6 +16,117 @@ function observedResponse(rawURL, statusCode = 200, headers = {}) {
     response: {statusCode}};
 }
 
+function correlationAPI() {
+  const aliases = new Map();
+  return {correlate: {
+    register({groupKey, trackId, role, aliases: keys}) {
+      for (const key of keys) {
+        const entries = aliases.get(key) || [];
+        if (!entries.some(ref => ref.groupKey === groupKey && ref.trackId === trackId && ref.role === role)) {
+          entries.push({groupKey, trackId, role});
+        }
+        aliases.set(key, entries);
+      }
+    },
+    find(key) { return aliases.get(key) || null; },
+  }};
+}
+
+function fixture(name) {
+  return JSON.parse(fs.readFileSync(path.join(__dirname, '../fixtures', name + '.json'), 'utf8'));
+}
+
+test('incremental preview pairs the observed tracks in either order, keeping the original addresses', () => {
+  const {observations: [metadata, video, audio], expected} = fixture('video-detail');
+  for (const order of [[video, audio], [audio, video]]) {
+    const api = correlationAPI();
+    const tracks = new Map();
+    for (const obs of [metadata, ...order]) {
+      // Each hook has a fresh runtime. Like the host, merge tracks by ID and
+      // preserve URLs/headers when an update contains only a reference.
+      const resource = plugin().onObservation(obs, api).resources[0];
+      for (const track of resource.tracks) {
+        tracks.set(track.id, {...tracks.get(track.id), ...track});
+      }
+      if (obs !== order[1]) {
+        assert.equal(resource.preview?.audioTrackId, undefined);
+        continue;
+      }
+      const ids = [resource.preview.trackId, resource.preview.audioTrackId];
+      assert.deepEqual(ids, ['video-137', 'audio-140']);
+      assert.equal(resource.tracks.filter(t => t.url).length, 1);
+      const plan = plugin().createDownloadPlan({resource: {...resource, tracks: [...tracks.values()]},
+        options: {selectedTrackIds: ids}});
+      assert.deepEqual(Array.from(plan.inputs, input => input.url), expected.resourceUrls);
+      assert.deepEqual(Array.from(plan.inputs, input => input.id), ids);
+    }
+  }
+});
+
+test('preview references never cross videos or treat an unresolved placeholder as downloadable', () => {
+  const api = correlationAPI();
+  const [metadata, video, audio] = fixture('video-detail').observations;
+  const p = plugin();
+  p.onObservation(metadata, api);
+  p.onObservation(audio, api);
+  const other = observedResponse('https://r1---sn-example.googlevideo.com/videoplayback?id=other&itag=137&mime=video%2Fmp4',
+    206, {Referer: ['https://www.youtube.com/watch?v=sampleVid01']});
+  assert.equal(p.onObservation(other, api).resources[0].preview.audioTrackId, undefined);
+  const unmerged = p.onObservation(video, api).resources[0];
+  assert.equal(unmerged.preview.audioTrackId, 'audio-140');
+  assert.equal(p.createDownloadPlan({resource: unmerged}), null);
+});
+
+test('late playback ranges retain the preferred quality and its compatible audio', () => {
+  for (const [quality, ids] of [['lowest', ['video-136', 'audio-140']], ['best', ['video-248', 'audio-251']]]) {
+    const api = correlationAPI();
+    let resource;
+    for (const [itag, mime] of [[136, 'video/mp4'], [251, 'audio/webm'], [248, 'video/webm'],
+      [140, 'audio/mp4'], [136, 'video/mp4']]) {
+      const obs = observedResponse('https://r1---sn-example.googlevideo.com/videoplayback?id=fixture&itag=' + itag +
+        '&mime=' + encodeURIComponent(mime), 206, {Referer: ['https://www.youtube.com/watch?v=sampleVid01']});
+      obs.settings = {quality};
+      resource = plugin().onObservation(obs, api).resources[0];
+    }
+    assert.deepEqual([resource.preview.trackId, resource.preview.audioTrackId], ids);
+    assert.equal(new Set(resource.tracks.map(track => track.id)).size, resource.tracks.length);
+  }
+});
+
+test('preview follows quality and container selection without adding audio to muxed or HLS video', () => {
+  const p = plugin();
+  const format = (itag, mimeType) => ({itag, mimeType,
+    url: 'https://r1---sn-example.googlevideo.com/videoplayback?id=fixture&itag=' + itag});
+  const adaptiveFormats = [format(136, 'video/mp4'), format(248, 'video/webm'),
+    format(140, 'audio/mp4'), format(251, 'audio/webm')];
+  const select = (quality, streamingData) => {
+    const obs = fixture('video-detail-progressive').observation;
+    const payload = JSON.parse(obs.response.body);
+    if (streamingData) payload.streamingData = streamingData;
+    obs.response.body = JSON.stringify(payload);
+    obs.settings = {quality};
+    return p.onObservation(obs, correlationAPI()).resources[0];
+  };
+  for (const [quality, ids] of [['lowest', ['video-136', 'audio-140']], ['best', ['video-248', 'audio-251']]]) {
+    const resource = select(quality, {adaptiveFormats});
+    assert.deepEqual([resource.preview.trackId, resource.preview.audioTrackId], ids);
+    const plan = p.createDownloadPlan({resource, options: {settings: {quality}}});
+    assert.deepEqual(Array.from(plan.inputs, input => input.id), ids);
+    const previewPlan = p.createDownloadPlan({resource, options: {selectedTrackIds: ids}});
+    assert.deepEqual(Array.from(previewPlan.inputs, input => input.id), ids);
+  }
+  const progressive = select('best');
+  assert.equal(progressive.preview.trackId, 'muxed-18');
+  assert.equal(progressive.preview.audioTrackId, undefined);
+  const formats = JSON.parse(fixture('video-detail-progressive').observation.response.body).streamingData.formats;
+  const withAudio = select('best', {formats, adaptiveFormats: [format(140, 'audio/mp4')]});
+  assert.equal(withAudio.preview.trackId, 'muxed-18');
+  assert.equal(withAudio.preview.audioTrackId, undefined);
+  const hls = select('best', {hlsManifestUrl: 'https://r1---sn-example.googlevideo.com/fixture.m3u8'});
+  assert.equal(hls.preview.trackId, 'hls');
+  assert.equal(hls.preview.audioTrackId, undefined);
+});
+
 test('YouTube playback fragments are claimed without inventing uncorrelated or SABR tracks', () => {
   const p = plugin();
   const api = {log() {}, correlate: {find() { return []; }}};
@@ -219,6 +330,25 @@ function captureMessage() {
 
 const captureContext = {origin: 'https://www.youtube.com', scriptId: 'media-source-capture',
   pageUrl: 'https://www.youtube.com/watch?v=otherVid001'};
+
+test('completed split capture previews its cache files and keeps default downloads on the capture', () => {
+  const p = plugin();
+  const message = captureMessage();
+  message.tracks.push({index: 1, role: 'audio', mime: 'audio/mp4', size: 20, captureKey: 'youtube:sampleVid01:mse:1'});
+  const resource = p.onPageMessage(message, captureContext, {}).resources[0];
+  assert.ok(resource.capabilities.includes('preview'));
+  const ids = [resource.preview.trackId, resource.preview.audioTrackId];
+  assert.deepEqual(ids, ['capture-video-0', 'capture-audio-1']);
+  const preview = p.createDownloadPlan({resource, options: {selectedTrackIds: ids}});
+  assert.deepEqual(Array.from(preview.inputs, input => input.captureKey), message.tracks.map(t => t.captureKey));
+  const networkIDs = ['video-137', 'audio-140'];
+  resource.tracks.push(...networkIDs.map(id => ({id, role: id.split('-')[0], executor: 'http-file',
+    url: 'https://r1---sn-example.googlevideo.com/videoplayback?itag=' + id.split('-')[1]})));
+  resource.preview = {renderer: 'video', trackId: networkIDs[0], audioTrackId: networkIDs[1]};
+  const network = p.createDownloadPlan({resource, options: {selectedTrackIds: networkIDs}});
+  assert.deepEqual(Array.from(network.inputs, input => input.id), networkIDs);
+  assert.deepEqual(Array.from(p.createDownloadPlan({resource}).inputs, input => input.id), ids);
+});
 
 test('capture validation canonicalizes HTTPS authorities without folding paths or video IDs', () => {
   const p = plugin();

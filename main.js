@@ -414,7 +414,7 @@ function captureActions(videoID) {
   return /^[A-Za-z0-9_-]{11}$/.test(videoID) ? [{id: "capture-download", data: {videoId: videoID}}] : [];
 }
 
-function playerResource(playerResponse, request, api) {
+function playerResource(playerResponse, request, api, settings) {
   if (!playerResponse || typeof playerResponse !== "object") return null;
   var playability = playerResponse.playabilityStatus || {};
   if (playability.status && playability.status !== "OK") return null;
@@ -501,16 +501,11 @@ function playerResource(playerResponse, request, api) {
   if (hlsURL) {
     resource.preview = {renderer: "video", mode: "proxy", mime: "application/vnd.apple.mpegurl", trackId: "hls"};
   }
-  for (var trackIndex = 0; trackIndex < tracks.length; trackIndex++) {
-    if (tracks[trackIndex].role !== "video" || tracks[trackIndex].executor === "hls") continue;
-    resource.capabilities = ["download", "preview", "open", "copy"];
-    resource.preview = {renderer: "video", mode: "range-proxy", mime: tracks[trackIndex].mime, codecs: tracks[trackIndex].codecs, trackId: tracks[trackIndex].id};
-    break;
-  }
+  setFilePreview(resource, settings, api);
   return resource;
 }
 
-function mediaResource(url, request, ref) {
+function mediaResource(url, request, ref, api, settings) {
   var role = roleFromMediaURL(url, ref && ref.role);
   var itag = queryValue(url, "itag");
   if (!role || !/^[0-9]{1,6}$/.test(itag) || queryValue(url, "sabr") === "1") return null;
@@ -540,9 +535,7 @@ function mediaResource(url, request, ref) {
     source: {pageUrl: videoID ? canonicalPageURL(videoID) : "https://www.youtube.com/", domain: "youtube.com"}
   };
   if (videoID) resource.metadata["youtube.videoId"] = videoID;
-  if (role === "video") {
-    resource.preview = {renderer: "video", mode: "range-proxy", mime: track.mime, codecs: track.codecs, trackId: track.id};
-  }
+  setFilePreview(resource, settings, api);
   return resource;
 }
 
@@ -588,16 +581,16 @@ function onObservation(observation, api) {
     if ((source && source !== "youtube") || (response.statusCode !== 200 && response.statusCode !== 206)) return {decision: "continue"};
     if (!source && !/^[0-9]{1,6}$/.test(queryValue(request.url, "itag"))) return {decision: "continue"};
     var identity = formatIdentity(request.url);
-    var refs = identity ? api.correlate.find(identity) : [];
+    var refs = identity ? api.correlate.find(identity) || [] : [];
     var youtubeReferer = /^https:\/\/(?:www\.|m\.)?youtube\.com(?::443)?(?:[/?#]|$)/i.test(firstHeader(request.headers, "referer"));
     if (!source && !refs.length && !youtubeReferer) return {decision: "continue"};
     var resources = [];
     for (var refIndex = 0; refIndex < refs.length; refIndex++) {
-      var matched = mediaResource(request.url, request, refs[refIndex]);
+      var matched = mediaResource(request.url, request, refs[refIndex], api, observation.settings);
       if (matched) resources.push(matched);
     }
     if (!refs.length) {
-      var fallback = mediaResource(request.url, request, null);
+      var fallback = mediaResource(request.url, request, null, api, observation.settings);
       if (fallback) resources.push(fallback);
     }
     if (!resources.length) {
@@ -619,7 +612,7 @@ function onObservation(observation, api) {
       isWatchRequest(request) ? "watch response did not contain a readable player response." : "player API response was not readable JSON.");
     return {decision: "continue"};
   }
-  var resource = playerResource(payload, request, api);
+  var resource = playerResource(payload, request, api, observation.settings);
   return {decision: "continue", handled: !!resource, resources: resource ? [resource] : []};
 }
 
@@ -760,15 +753,63 @@ function onPageMessage(message, context, api) {
     },
     source: {pageUrl: canonicalPageURL(videoID, pageURL), domain: "youtube.com"}
   };
+  if (hasAudio) setFilePreview(resource, context.settings);
   logOnce(api, "capture-complete:" + videoID, "MediaSource capture completed with " + tracks.length + " track(s).");
   return {ok: true, data: {accepted: true}, resources: [resource], autoDownload: true};
+}
+
+// Each observation gets a fresh runtime. Remember only IDs of resolved media
+// for this video, never signed URLs, page credentials or unready formats.
+function addPreviewReferences(tracks, key, correlate) {
+  var prefix = "youtube-preview:" + key + ":";
+  var seen = {};
+  tracks.forEach(function (track) {
+    var container = mimeOnly(track.mime).indexOf("webm") >= 0 ? "webm" : "mp4";
+    correlate.register({groupKey: key, role: track.role, trackId: track.id, aliases: [prefix + container]});
+    seen[track.id] = true;
+  });
+  ["mp4", "webm"].forEach(function (container) {
+    (correlate.find(prefix + container) || []).forEach(function (ref) {
+      if (ref.groupKey !== key || seen[ref.trackId]) return;
+      var match = /^(video|audio|muxed)-(\d{1,6})$/.exec(ref.trackId);
+      if (!match || ref.role !== (match[1] === "audio" ? "audio" : "video")) return;
+      var details = itagDetails(match[2], ref.role);
+      tracks.push({id: ref.trackId, role: ref.role, mime: ref.role + "/" + container,
+        itag: match[2], width: details.width, height: details.height, bitrate: details.bitrate});
+      seen[ref.trackId] = true;
+    });
+  });
+}
+
+function setFilePreview(resource, settings, api) {
+  var tracks = resource.tracks.filter(function (track) { return track.executor !== "hls"; });
+  if (!tracks.length) return;
+  if (api && api.correlate && api.correlate.register && api.correlate.find) {
+    addPreviewReferences(tracks, resource.groupKey, api.correlate);
+  }
+  var lowest = (settings || {}).quality === "lowest";
+  var video = selectedTrack(tracks, "video", [], lowest);
+  if (!video) return;
+  var audio = video.id.indexOf("muxed-") === 0 ? null : compatibleAudio(tracks, video, [], lowest);
+  if (!audio) {
+    var muxed = tracks.filter(function (track) { return track.id.indexOf("muxed-") === 0; });
+    video = selectedTrack(muxed, "video", [], lowest) || video;
+  }
+  // ID-only references preserve the other observation's URL and headers on
+  // merge. If the catalog was cleared meanwhile, the track remains partial.
+  [video, audio].forEach(function (track) {
+    if (track && !track.url && !track.captureKey) resource.tracks.push({id: track.id, role: track.role});
+  });
+  resource.capabilities = ["download", "preview", "open", "copy"];
+  resource.preview = {renderer: "video", mode: "range-proxy", mime: video.mime, codecs: video.codecs, trackId: video.id};
+  if (audio) resource.preview.audioTrackId = audio.id;
 }
 
 function selectedTrack(tracks, role, selectedIDs, lowest) {
   var candidates = [];
   for (var index = 0; index < tracks.length; index++) {
     var track = tracks[index] || {};
-    if (track.role !== role || (!track.url && !track.captureKey)) continue;
+    if (track.role !== role) continue;
     if (selectedIDs.length && selectedIDs.indexOf(track.id) >= 0) return track;
     candidates.push(track);
   }
@@ -780,7 +821,7 @@ function selectedTrack(tracks, role, selectedIDs, lowest) {
     }
     var bitrate = numberValue(left.bitrate) - numberValue(right.bitrate);
     if (bitrate) return bitrate;
-    return numberValue(queryValue(left.url, "itag")) - numberValue(queryValue(right.url, "itag"));
+    return numberValue(left.itag || queryValue(left.url, "itag")) - numberValue(right.itag || queryValue(right.url, "itag"));
   });
   return lowest ? candidates[0] : candidates[candidates.length - 1];
 }
@@ -792,7 +833,7 @@ function compatibleAudio(tracks, video, selectedIDs, lowest) {
   var compatible = [];
   for (var index = 0; index < tracks.length; index++) {
     var track = tracks[index] || {};
-    if (track.role !== "audio" || (!track.url && !track.captureKey)) continue;
+    if (track.role !== "audio") continue;
     if ((mimeOnly(track.mime).indexOf("webm") >= 0) === wantsWebM) compatible.push(track);
   }
   return compatible.length ? selectedTrack(compatible, "audio", [], lowest) : selected;
@@ -800,17 +841,23 @@ function compatibleAudio(tracks, video, selectedIDs, lowest) {
 
 function createDownloadPlan(input) {
   var resource = input.resource || {};
-  var tracks = resource.tracks || [];
+  var tracks = (resource.tracks || []).filter(function (track) { return track && (track.url || track.captureKey); });
+  var options = input.options || {};
+  var settings = options.settings || {};
+  var selectedIDs = Array.isArray(options.selectedTrackIds) ? options.selectedTrackIds : [];
+  // A later player response can offer an explicit network preview while a
+  // completed capture still owns the default download.
+  var preview = resource.preview || {};
+  var paired = preview.audioTrackId && selectedIDs.length === 2 &&
+    selectedIDs[0] === preview.trackId && selectedIDs[1] === preview.audioTrackId &&
+    selectedIDs.every(function (id) { return tracks.some(function (track) { return track.id === id && track.url; }); });
   // Completed browser capture should not fall back to previously observed, possibly expired URLs.
-  if ((resource.metadata || {})["youtube.captureMode"] === "media-source") {
+  if (!paired && (resource.metadata || {})["youtube.captureMode"] === "media-source") {
     var capturedIDs = (resource.metadata || {})["youtube.captureTrackIds"];
     tracks = tracks.filter(function (track) {
       return track.executor === "capture-file" && (!Array.isArray(capturedIDs) || capturedIDs.indexOf(track.id) >= 0);
     });
   }
-  var options = input.options || {};
-  var settings = options.settings || {};
-  var selectedIDs = Array.isArray(options.selectedTrackIds) ? options.selectedTrackIds : [];
   var lowest = settings.quality === "lowest";
   var video = selectedTrack(tracks, "video", selectedIDs, lowest);
   if (!video) return null;

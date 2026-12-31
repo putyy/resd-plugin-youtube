@@ -8,6 +8,7 @@ A YouTube video plugin for [res-downloader](https://github.com/putyy/res-downloa
 
 - Supports regular watch pages and Shorts.
 - Detects available video and audio tracks, captures them, and merges them for download.
+- App versions with split-track preview can play video and audio together once both tracks are available. If the audio fails to load, the video can still play silently.
 - Lets you select captured qualities and view capture and download progress in the application.
 - Keeps YouTube playback fragments, video thumbnails on `ytimg.com`, and YouTube search sounds out of the standalone resource list; other paths retain generic detection.
 
@@ -28,7 +29,7 @@ Expand **Advanced operations** on the Plugin Management card to use **Current vi
 
 ## Notes
 
-- Requires a configured FFmpeg installation, version 6.0 or later.
+- Split-track preview works without FFmpeg. Merging video and audio for download requires FFmpeg 6.0 or later.
 - Stay on the current video during capture. Do not close or manually refresh the page, seek, or switch Shorts until capture finishes and the download is queued. Seeing the next video in the list does not mean its capture is complete.
 - Do not capture the same video on multiple pages at once. Cancel app-started captures in operation history; cancellation does not undo downloads already created. Manual reloads or navigation interrupt capture and require a fresh submission.
 - Starting capture partway through a video may return playback to the beginning to reload the tracks. If fragments are missing or out of order, or playback stalls, the plugin can automatically reload and retry once. If capture still fails, refresh the page and click **Capture and download** again from the beginning. Captures started from the app require a host version that supports reload continuation.
